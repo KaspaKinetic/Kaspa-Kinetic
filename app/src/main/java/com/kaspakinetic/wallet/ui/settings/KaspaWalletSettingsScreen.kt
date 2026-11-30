@@ -158,7 +158,7 @@ fun KaspaWalletSettingsScreen(
         scope.launch {
             viewModel.revealActiveSeedPhrase(authToken)
                 .onSuccess { phrase -> showSeedDialog = phrase.split(' ') }
-                .onFailure { viewModel.showMessage(it.message ?: "Unable to reveal recovery phrase") }
+                .onFailure { viewModel.showMessage(it.message ?: walletStrings.seedRevealFailedError) }
         }
     }
 
@@ -349,13 +349,11 @@ fun KaspaWalletSettingsScreen(
                                                     onFallbackOrError = {},
                                                 )
                                             } else {
-                                                viewModel.showMessage("Unable to verify biometrics in this context.")
+                                                viewModel.showMessage(walletStrings.biometricVerifyContextError)
                                             }
                                         }
                                         com.kaspakinetic.wallet.core.security.AuthPolicyDecision.FAIL_CLOSED_BIOMETRIC_UNAVAILABLE -> {
-                                            viewModel.showMessage(
-                                                "Biometric authentication is enabled but unavailable. Set a 6-digit PIN or restore biometrics before viewing your recovery phrase.",
-                                            )
+                                            viewModel.showMessage(walletStrings.biometricUnavailableSeedError)
                                         }
                                         com.kaspakinetic.wallet.core.security.AuthPolicyDecision.ALLOW_UNPROTECTED -> {
                                             openSeedReveal()

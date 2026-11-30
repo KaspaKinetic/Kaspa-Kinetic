@@ -148,6 +148,7 @@ fun FullScreenPinOverlay(
     var entered by remember { mutableStateOf("") }
     var firstPin by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var showingLockoutError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var lockoutRemainingMs by remember { mutableStateOf(remainingLockoutMsProvider().coerceAtLeast(0L)) }
 
@@ -158,7 +159,7 @@ fun FullScreenPinOverlay(
         val mins = totalSec / 60L
         val secs = totalSec % 60L
         val timeText = if (mins > 0L) "${mins}m ${secs}s" else "${secs}s"
-        return "Too many failed attempts. Try again in $timeText."
+        return com.kaspakinetic.wallet.ui.locale.safeFormatLocalized(walletStrings.pinLockoutWaitFmt, timeText)
     }
 
     LaunchedEffect(stage, lockoutRemainingMs) {
@@ -166,12 +167,14 @@ fun FullScreenPinOverlay(
             var rem = remainingLockoutMsProvider().coerceAtLeast(0L)
             lockoutRemainingMs = rem
             while (rem > 0L) {
+                showingLockoutError = true
                 errorMsg = formatLockoutNotice(rem)
                 delay(500L)
                 rem = remainingLockoutMsProvider().coerceAtLeast(0L)
                 lockoutRemainingMs = rem
             }
-            if (errorMsg?.startsWith("Too many failed attempts") == true) {
+            if (showingLockoutError) {
+                showingLockoutError = false
                 errorMsg = null
             }
         }

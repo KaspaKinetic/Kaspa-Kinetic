@@ -48,8 +48,10 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -132,6 +134,7 @@ fun MainWalletScreen(
     walletState: WalletUiState,
     onOpenDrawer: () -> Unit,
     onOpenNodeStatus: () -> Unit,
+    onDismissTlsPlaintextFallbackBanner: () -> Unit = {},
     onToggleHideBalances: () -> Unit,
     onRefresh: () -> Unit,
     onOpenQrScanner: () -> Unit,
@@ -260,6 +263,62 @@ fun MainWalletScreen(
                     ),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
+                    // Tier 2 Plaintext gRPC Fallback Notice (non-blocking, dismissible, localized)
+                    if (walletState.showTlsPlaintextFallbackBanner) {
+                        item(key = "tls_plaintext_fallback_banner") {
+                            val amberAccent = Color(0xFFF39C12)
+                            FluidGlassCard(
+                                modifier = Modifier.fillMaxWidth(),
+                                backdrop = effectiveAmbient,
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable(onClick = onOpenNodeStatus),
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.WarningAmber,
+                                        contentDescription = null,
+                                        tint = amberAccent,
+                                        modifier = Modifier.padding(top = 2.dp).size(18.dp),
+                                    )
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                                    ) {
+                                        Text(
+                                            text = walletStrings.tlsPlaintextFallbackTitle,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            color = amberAccent,
+                                        )
+                                        Text(
+                                            text = walletStrings.tlsPlaintextFallbackBody,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = glassSecondaryContentColor(),
+                                        )
+                                    }
+                                    FluidGlassIconButton(
+                                        onClick = onDismissTlsPlaintextFallbackBanner,
+                                        size = 28.dp,
+                                        preset = GlassPreset.FloatingBar,
+                                        useBackdropCapture = false,
+                                        lockParentGestures = false,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = walletStrings.restFallbackGotItButton,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // 1. Primary Balance Card (with Privacy Mask Eye Toggle next to Refresh!)
                     item(key = "balance_card") {
                         FluidGlassCard(

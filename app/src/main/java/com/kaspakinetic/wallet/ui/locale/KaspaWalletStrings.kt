@@ -166,11 +166,11 @@ open class KaspaWalletStrings {
     open val connectionModeLabel: String = "Node Connection"
     open val publicNetworkLabel: String = "Public Network"
     open val connectOwnNodeLabel: String = "Connect Own Node"
-    open val nodeModeAutoScanTitle: String = "Automatic Scan"
+    open val nodeModeAutoScanTitle: String = "Automatic Scan (Plaintext gRPC)"
     open val nodeModeRecommendedBadge: String = "Recommended"
-    open val nodeModeAutoScanDesc: String = "Finds the lowest-ping synced community Kaspa nodes via DNS seeds & P2P gossip, with automatic TLS fallback if port 16110 is firewalled."
-    open val nodeModeTlsOnlyTitle: String = "TLS Only (node.kaspium.io:443)"
-    open val nodeModeTlsOnlyDesc: String = "Always use encrypted TLS gRPC transport. Ideal for untrusted public Wi-Fi."
+    open val nodeModeAutoScanDesc: String = "Connects directly to fast synced community Kaspa nodes via DNS seeds & P2P gossip (unencrypted plaintext gRPC), with TLS and Public REST fallback."
+    open val nodeModeTlsOnlyTitle: String = "TLS First (Auto Fallback)"
+    open val nodeModeTlsOnlyDesc: String = "Connects via encrypted TLS gRPC first, falls back to community plaintext gRPC with a warning if TLS is unavailable, and uses Public REST only as a last resort."
     open val nodeModeCustomTitle: String = "Custom Node"
     open val nodeModeCustomDesc: String = "Connect directly to your own kaspad gRPC host:port with optional TLS."
     open val customGrpcLabel: String = "Node gRPC Endpoint (host:port)"
@@ -764,7 +764,7 @@ open class KaspaWalletStrings {
     open val covIntroPiggyBack: String = "Tap Unlock (Goal Reached) the moment your vault hits or exceeds your target, or tap Unlock (Fallback Date) once the safety date arrives."
 
     open val covIntroRecurringAnalogy: String = "Think of this like a prepaid allowance jar that releases a fixed amount on schedule — and you can cancel anytime."
-    open val covIntroRecurringWhat: String = "Releases a fixed KAS allowance each cycle directly to the recipient while keeping the rest of the pool locked on-chain."
+    open val covIntroRecurringWhat: String = "Releases a fixed KAS allowance on a schedule anchored to the date you created it while keeping the rest of the pool locked on-chain. Unclaimed cycles roll over: if the recipient misses multiple cycles without claiming, those past cycles do not expire and can still be claimed back-to-back until caught up."
     open val covIntroRecurringHow: String = "Fund the KAS pool and share the Allowance .kpass file or QR with the recipient. They import it into Shared and tap Claim on schedule (0.00 KAS needed in their wallet)."
     open val covIntroRecurringBack: String = "Tap Cancel & Reclaim Remaining anytime as the owner to immediately withdraw all remaining KAS back to your wallet."
 
@@ -961,6 +961,23 @@ open class KaspaWalletStrings {
     open val onboardingDisclaimerClause3Body: String = "Covenants enforce rules directly on Kaspa consensus. You are solely responsible for verifying lock durations, destination addresses, and keeping .kinetic backups safe."
     open val onboardingDisclaimerClause4Title: String = "Market Data & Limitation of Liability"
     open val onboardingDisclaimerClause4Body: String = "Prices, FX rates, and P&L estimates come from third-party feeds and are informational only (not financial or tax advice). Developers and contributors are not liable for any loss of funds, bugs, outages, or compromised devices; use strictly at your own risk."
+
+    // v1.0.1 — Three-Tier Node Fallback, Hardened Auth/PIN Lockout, & Covenant Guardrails
+    open val tlsPlaintextFallbackTitle: String = "Using Plaintext Community Node"
+    open val tlsPlaintextFallbackBody: String = "Encrypted TLS gRPC was unavailable, so Kaspa Kinetic fell back to an unencrypted community gRPC node. Syncing works normally and your keys never leave this device."
+    open val pinLockoutWaitFmt: String = "Too many failed attempts. Try again in %s."
+    open val biometricUnavailableSigningError: String = "Biometric authentication is enabled but unavailable on this device. Set a 6-digit PIN in Settings or restore biometrics before signing."
+    open val biometricUnavailableSeedError: String = "Biometric authentication is enabled but unavailable. Set a 6-digit PIN or restore biometrics before viewing your recovery phrase."
+    open val biometricVerifyContextError: String = "Unable to verify biometrics in this context."
+    open val seedRevealFailedError: String = "Unable to reveal recovery phrase."
+    open val covOwnAddressWarning: String = "Using your own address is not recommended — use an independent wallet or seed for real protection."
+    open val covDailyRollingWindowCreateHint: String = "Spend limit resets on a rolling window after this period passes without spends or top-ups."
+    open val covDailyRollingWindowDetailHint: String = "Rolling window: resets after a full window with no spends or top-ups."
+    open val covGoalExternalDepositHint: String = "Use the in-app Top Up action to add funds toward your goal. External deposits sent straight to the vault address do not count toward the bound goal balance (and can be rescued after the fallback unlock)."
+    open val covSubscriptionRolloverHintFmt: String = "Minimum payout: 0.02 %s. Unclaimed cycles roll over and can be claimed back-to-back until caught up."
+    open val covSubscriptionMinAllowanceErrorFmt: String = "Allowance per cycle must be at least 0.02 %s."
+    open val covDmsTopUpResetsTimerHint: String = "Topping up also resets the inactivity timer."
+    open val covLegacyV1Banner: String = "Legacy v1.0 Vault (Exit Only): Please withdraw or reclaim your funds and recreate on v1.0.1 for hardened L1 security."
 }
 
 private val DefaultKaspaWalletStrings = KaspaWalletStrings()

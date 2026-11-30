@@ -148,6 +148,7 @@ data class WalletUiState(
     val snackbarMessage: String? = null,
     val lastSyncError: String? = null,
     val showRestFallbackWarning: Boolean = false,
+    val showTlsPlaintextFallbackBanner: Boolean = false,
 ) {
     val activeWallet: WalletRecord? get() = prefs.activeWallet
     val activeNetwork: KaspaNetwork get() = prefs.nodeConfig.network
@@ -545,6 +546,7 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
     private var pendingTxRefreshPolls: Int = 0
     private var lastConnectivityRecoverMs: Long = 0L
     private var shownRestWarningThisEpisode: Boolean = false
+    private var dismissedTlsPlaintextBannerThisEpisode: Boolean = false
     private val utxoReconciler = UtxoReconciler()
     private val liveSessionUtxoTxIds: MutableSet<String> = java.util.Collections.synchronizedSet(HashSet())
     private val pendingVerifyLock = Any()
@@ -588,6 +590,7 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         viewModelScope.launch {
+            runCatching { dataRepo.migrateNodeModeDefaultForV101IfNeeded() }
             dataRepo.state.collect { prefs ->
                 val prevWalletId = _uiState.value.prefs.activeWalletId
                 val prevNet = _uiState.value.prefs.nodeConfig
@@ -654,7 +657,13 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     if (nodeEndpointChanged || walletOrNetworkChanged) {
                         shownRestWarningThisEpisode = false
-                        _uiState.update { it.copy(showRestFallbackWarning = false) }
+                        dismissedTlsPlaintextBannerThisEpisode = false
+                        _uiState.update {
+                            it.copy(
+                                showRestFallbackWarning = false,
+                                showTlsPlaintextFallbackBanner = false,
+                            )
+                        }
                     }
                     val capturedEpoch = activeWalletEpoch.get()
                     if (needsInitialDiscovery) {
@@ -745,6 +754,11 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(showRestFallbackWarning = false) }
     }
 
+    fun dismissTlsPlaintextFallbackBanner() {
+        dismissedTlsPlaintextBannerThisEpisode = true
+        _uiState.update { it.copy(showTlsPlaintextFallbackBanner = false) }
+    }
+
     /**
      * Debounced (1.5s) REST fallback notice: only shows the warning if gRPC is STILL genuinely
      * disconnected after the grace window, preventing transient 1-second flashes during navigation
@@ -778,13 +792,24 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
         val isTls = activeEp?.useTls ?: config.resolvedGrpcEndpoint().third
         val epDisplay = activeEp?.hostPort ?: config.resolvedGrpcEndpoint().let { (h, p, _) -> "$h:$p" }
         val poolCount = network.activePoolCount(config)
+        val isPlaintextFallbackUnderTlsFirst =
+            config.effectiveConnectionMode == NodeConnectionMode.TLS_ONLY && !isTls
+        if (!isPlaintextFallbackUnderTlsFirst) {
+            dismissedTlsPlaintextBannerThisEpisode = false
+        }
+        val showPlaintextBanner =
+            isPlaintextFallbackUnderTlsFirst && !dismissedTlsPlaintextBannerThisEpisode
         val transportLabel = when (config.effectiveConnectionMode) {
             NodeConnectionMode.AUTOMATIC_SCAN -> if (isTls) {
                 "Auto Scan • TLS Fallback"
             } else {
                 "Auto Scan • Plaintext gRPC"
             }
-            NodeConnectionMode.TLS_ONLY -> "TLS Only • gRPC (TLS)"
+            NodeConnectionMode.TLS_ONLY -> if (isTls) {
+                "TLS First • gRPC (TLS)"
+            } else {
+                "TLS First • Plaintext gRPC Fallback"
+            }
             NodeConnectionMode.CUSTOM -> "Custom • gRPC (${if (isTls) "TLS" else "Plaintext"})"
         }
         val updated = prev.copy(
@@ -804,6 +829,7 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
             val needStateUpdate = state.syncStatus != SyncStatus.SYNCED ||
                 state.lastSyncError != null ||
                 state.showRestFallbackWarning ||
+                state.showTlsPlaintextFallbackBanner != showPlaintextBanner ||
                 state.nodeHealth?.transportUsed != updated.transportUsed ||
                 state.nodeHealth?.activeEndpoint != updated.activeEndpoint ||
                 state.nodeHealth?.activePoolCount != updated.activePoolCount
@@ -812,6 +838,7 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                     syncStatus = SyncStatus.SYNCED,
                     lastSyncError = null,
                     showRestFallbackWarning = false,
+                    showTlsPlaintextFallbackBanner = showPlaintextBanner,
                     nodeHealth = updated,
                 )
             } else {

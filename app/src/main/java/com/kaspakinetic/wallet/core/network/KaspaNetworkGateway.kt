@@ -83,6 +83,7 @@ interface KaspaNetworkGateway {
     fun clearRestBackoffOnUserRefresh() {}
     fun activePoolCount(config: NodeConfig): Int = 0
     fun activeGrpcEndpoint(config: NodeConfig): NodeEndpoint? = null
+    fun isUsingTlsPlaintextFallback(config: NodeConfig): Boolean = false
     fun onNetworkPathChanged() {}
     suspend fun refreshNodePoolIfNeeded(config: NodeConfig, force: Boolean = false): Int = 0
     suspend fun verifyOrReconnectGrpc(config: NodeConfig, forceRebuild: Boolean = false): NodeHealth? = null
@@ -238,10 +239,7 @@ class OkHttpKaspaNetworkGateway(
     }
 
     private fun tlsEndpointsFor(config: NodeConfig): List<NodeEndpoint> {
-        // HW-03: TLS_ONLY MUST NEVER silently downgrade to a plaintext gRPC endpoint.
-        // Mainnet uses verified TLS gRPC endpoints (toccata.kaspium.io:443, node.kaspium.io:443).
-        // Testnet-10 has no public built-in TLS gRPC endpoint, so TLS_ONLY returns empty here and
-        // cleanly fails over to HTTPS REST (https://api-tn10.kaspa.org) instead of plaintext :16210.
+        // Tier 1 (Primary): Built-in verified TLS gRPC endpoints (toccata.kaspium.io:443, node.kaspium.io:443 on Mainnet).
         val builtInTls = KaspaNodePool.tlsFallbackEndpoints(config.network).filter { it.useTls }
         if (builtInTls.isNotEmpty()) return builtInTls
         val fixed = fixedEndpointFor(config)
@@ -258,7 +256,8 @@ class OkHttpKaspaNetworkGateway(
                 if (ep.key != fixedEndpointFor(config).key) return null
             }
             NodeConnectionMode.TLS_ONLY -> {
-                if (tlsEndpointsFor(config).none { it.key == ep.key }) return null
+                // Accepts both Tier 1 TLS endpoints AND Tier 2 community plaintext gRPC fallback endpoints.
+                Unit
             }
             NodeConnectionMode.AUTOMATIC_SCAN -> Unit
         }
@@ -288,12 +287,20 @@ class OkHttpKaspaNetworkGateway(
                 if (fixed.key in excludeKeys) null else fixed
             }
             NodeConnectionMode.TLS_ONLY -> {
+                // Three-Tier Fallback Order (TLS First (Auto Fallback)):
+                // Tier 1: Encrypted TLS gRPC (reuse sticky TLS if connected, else try untried TLS endpoints)
                 val current = currentClientIfCompatible(config)
-                if (current != null && current.first.isConnected && current.second.key !in excludeKeys) {
-                    current.second
-                } else {
-                    tlsEndpointsFor(config).firstOrNull { it.key !in excludeKeys }
+                if (current != null && current.first.isConnected && current.second.useTls && current.second.key !in excludeKeys) {
+                    return current.second
                 }
+                val nextTls = tlsEndpointsFor(config).firstOrNull { it.key !in excludeKeys }
+                if (nextTls != null) return nextTls
+
+                // Tier 2: Community plaintext gRPC fallback ONLY after all Tier 1 TLS endpoints are unavailable/exhausted
+                if (current != null && current.first.isConnected && !current.second.useTls && current.second.key !in excludeKeys) {
+                    return current.second
+                }
+                nodePool.getPreferredCommunityEndpoint(config.network, excludeKeys = excludeKeys)
             }
             NodeConnectionMode.AUTOMATIC_SCAN -> {
                 // Reuse the currently sticky active endpoint when connected and not excluded
@@ -309,16 +316,17 @@ class OkHttpKaspaNetworkGateway(
 
     /**
      * Executes a gRPC operation with automatic node-pool failover:
+     * - [NodeConnectionMode.TLS_ONLY] (TLS First): Tier 1 encrypted TLS gRPC -> Tier 2 community
+     *   plaintext gRPC (DNS seeds / P2P gossip) -> caller falls back to Tier 3 Public HTTPS REST.
      * - [NodeConnectionMode.AUTOMATIC_SCAN]: verified community `:16110` nodes -> Mainnet TLS
      *   endpoints (`toccata.kaspium.io:443`, `node.kaspium.io:443`).
-     * - [NodeConnectionMode.TLS_ONLY]: fails over cleanly across Mainnet TLS endpoints.
      * - Consensus rejections (`Broadcast rejected:`) are never retried across nodes.
      */
     private suspend fun <T> withGrpcFailover(
         config: NodeConfig,
         maxAttempts: Int = when (config.effectiveConnectionMode) {
             NodeConnectionMode.AUTOMATIC_SCAN -> 5
-            NodeConnectionMode.TLS_ONLY -> tlsEndpointsFor(config).size.coerceAtLeast(1)
+            NodeConnectionMode.TLS_ONLY -> tlsEndpointsFor(config).size + 4
             NodeConnectionMode.CUSTOM -> 1
         },
         block: suspend (KaspadGrpcClient, NodeEndpoint) -> T,
@@ -333,9 +341,11 @@ class OkHttpKaspaNetworkGateway(
             tried.add(endpoint.key)
             val grpc = getOrCreateClientForEndpoint(config, endpoint)
             val start = System.currentTimeMillis()
+            val trackInPool = config.effectiveConnectionMode == NodeConnectionMode.AUTOMATIC_SCAN ||
+                (config.effectiveConnectionMode == NodeConnectionMode.TLS_ONLY && !endpoint.useTls)
             try {
                 val value = block(grpc, endpoint)
-                if (config.effectiveConnectionMode == NodeConnectionMode.AUTOMATIC_SCAN) {
+                if (trackInPool) {
                     val latency = (System.currentTimeMillis() - start).coerceAtLeast(1L)
                     nodePool.recordSuccess(config.network, endpoint, latencyMs = latency)
                 }
@@ -348,12 +358,12 @@ class OkHttpKaspaNetworkGateway(
                     throw rejected
                 }
                 lastError = rejected
-                if (config.effectiveConnectionMode == NodeConnectionMode.AUTOMATIC_SCAN) {
+                if (trackInPool) {
                     nodePool.recordFailure(config.network, endpoint)
                 }
             } catch (t: Throwable) {
                 lastError = t
-                if (config.effectiveConnectionMode == NodeConnectionMode.AUTOMATIC_SCAN) {
+                if (trackInPool) {
                     nodePool.recordFailure(config.network, endpoint)
                 }
             }
@@ -371,20 +381,37 @@ class OkHttpKaspaNetworkGateway(
         return pair.first.lastActivityAgeMs()
     }
 
-    override fun activePoolCount(config: NodeConfig): Int =
-        if (config.effectiveConnectionMode == NodeConnectionMode.AUTOMATIC_SCAN) {
-            nodePool.activeVerifiedCount(config.network)
-        } else {
-            if (isGrpcActive(config)) 1 else 0
+    override fun activePoolCount(config: NodeConfig): Int = when (config.effectiveConnectionMode) {
+        NodeConnectionMode.AUTOMATIC_SCAN -> nodePool.activeVerifiedCount(config.network)
+        NodeConnectionMode.TLS_ONLY -> {
+            val active = currentClientIfCompatible(config)
+            if (active != null && active.first.isConnected && !active.second.useTls) {
+                nodePool.activeVerifiedCount(config.network).coerceAtLeast(1)
+            } else if (isGrpcActive(config)) {
+                1
+            } else {
+                0
+            }
         }
+        NodeConnectionMode.CUSTOM -> if (isGrpcActive(config)) 1 else 0
+    }
 
     override fun activeGrpcEndpoint(config: NodeConfig): NodeEndpoint? {
         currentClientIfCompatible(config)?.second?.let { return it }
-        return if (config.effectiveConnectionMode == NodeConnectionMode.AUTOMATIC_SCAN) {
-            nodePool.rankedActiveEndpoints(config.network, includeTlsFallback = true).firstOrNull()
-        } else {
-            fixedEndpointFor(config)
+        return when (config.effectiveConnectionMode) {
+            NodeConnectionMode.AUTOMATIC_SCAN ->
+                nodePool.rankedActiveEndpoints(config.network, includeTlsFallback = true).firstOrNull()
+            NodeConnectionMode.TLS_ONLY ->
+                tlsEndpointsFor(config).firstOrNull()
+                    ?: nodePool.rankedActiveEndpoints(config.network, includeTlsFallback = false).firstOrNull()
+            NodeConnectionMode.CUSTOM -> fixedEndpointFor(config)
         }
+    }
+
+    override fun isUsingTlsPlaintextFallback(config: NodeConfig): Boolean {
+        if (config.effectiveConnectionMode != NodeConnectionMode.TLS_ONLY) return false
+        val current = currentClientIfCompatible(config) ?: return false
+        return current.first.isConnected && !current.second.useTls
     }
 
     override fun onNetworkPathChanged() {
@@ -392,10 +419,21 @@ class OkHttpKaspaNetworkGateway(
     }
 
     override suspend fun refreshNodePoolIfNeeded(config: NodeConfig, force: Boolean): Int {
-        if (config.effectiveConnectionMode != NodeConnectionMode.AUTOMATIC_SCAN) {
-            return if (isGrpcActive(config)) 1 else 0
+        return when (config.effectiveConnectionMode) {
+            NodeConnectionMode.AUTOMATIC_SCAN -> nodePool.ensurePoolPopulated(config.network, force = force)
+            NodeConnectionMode.TLS_ONLY -> {
+                val active = currentClientIfCompatible(config)
+                val tlsConnected = active != null && active.first.isConnected && active.second.useTls
+                if (tlsConnected) {
+                    1
+                } else if (tlsEndpointsFor(config).isEmpty() || !isGrpcActive(config) || force) {
+                    nodePool.ensurePoolPopulated(config.network, force = force)
+                } else {
+                    nodePool.activeVerifiedCount(config.network).coerceAtLeast(1)
+                }
+            }
+            NodeConnectionMode.CUSTOM -> if (isGrpcActive(config)) 1 else 0
         }
-        return nodePool.ensurePoolPopulated(config.network, force = force)
     }
 
     override suspend fun verifyOrReconnectGrpc(config: NodeConfig, forceRebuild: Boolean): NodeHealth? =
@@ -441,7 +479,11 @@ class OkHttpKaspaNetworkGateway(
             } else {
                 "Auto Scan • Plaintext gRPC"
             }
-            NodeConnectionMode.TLS_ONLY -> "TLS Only • gRPC ($proto)"
+            NodeConnectionMode.TLS_ONLY -> if (endpoint.useTls) {
+                "TLS First • gRPC (TLS)"
+            } else {
+                "TLS First • Plaintext gRPC Fallback"
+            }
             NodeConnectionMode.CUSTOM -> "Custom • gRPC ($proto)"
         }
         return health.copy(
@@ -576,7 +618,7 @@ class OkHttpKaspaNetworkGateway(
         val tried = LinkedHashSet<String>()
         val maxAttempts = when (config.effectiveConnectionMode) {
             NodeConnectionMode.AUTOMATIC_SCAN -> 5
-            NodeConnectionMode.TLS_ONLY -> tlsEndpointsFor(config).size.coerceAtLeast(1)
+            NodeConnectionMode.TLS_ONLY -> tlsEndpointsFor(config).size + 4
             NodeConnectionMode.CUSTOM -> 1
         }
 
@@ -590,13 +632,15 @@ class OkHttpKaspaNetworkGateway(
                 onConnectionChanged = onConnectionChanged,
             )
             val start = System.currentTimeMillis()
+            val trackInPool = config.effectiveConnectionMode == NodeConnectionMode.AUTOMATIC_SCAN ||
+                (config.effectiveConnectionMode == NodeConnectionMode.TLS_ONLY && !endpoint.useTls)
             val ok = runCatching {
                 val info = if (forceRebuild || attempt > 0) {
                     grpc.forceReconnect(timeoutMs = 7_500L)
                 } else {
                     grpc.verifyOrReconnect(timeoutMs = 7_500L)
                 }
-                if (config.effectiveConnectionMode == NodeConnectionMode.AUTOMATIC_SCAN) {
+                if (trackInPool) {
                     if (!info.isSynced || !info.isUtxoIndexed) {
                         throw IOException("Node is not synced or missing UTXO index")
                     }
@@ -634,7 +678,7 @@ class OkHttpKaspaNetworkGateway(
                 }
             } else {
                 grpc.setListeners(null, null, null)
-                if (config.effectiveConnectionMode == NodeConnectionMode.AUTOMATIC_SCAN) {
+                if (trackInPool) {
                     nodePool.recordFailure(config.network, endpoint)
                 }
             }
@@ -1399,9 +1443,40 @@ class OkHttpKaspaNetworkGateway(
         }
     }
 
+    internal suspend fun resolveEndpointSequenceForTest(
+        config: NodeConfig,
+        maxSteps: Int = 8,
+    ): List<NodeEndpoint> {
+        val tried = LinkedHashSet<String>()
+        val result = ArrayList<NodeEndpoint>()
+        repeat(maxSteps.coerceAtLeast(1)) {
+            val next = selectEndpoint(config, excludeKeys = tried) ?: return result
+            tried.add(next.key)
+            result.add(next)
+        }
+        return result
+    }
+
     companion object {
         const val MAX_JSON_RESPONSE_BYTES: Int = 8 * 1024 * 1024 // 8 MiB
         const val MAX_EXTERNAL_JSON_BYTES: Int = 1 * 1024 * 1024 // 1 MiB
         const val MAX_ERROR_BODY_BYTES: Int = 16 * 1024 // 16 KiB
+
+        /**
+         * Canonical ordered failover plan for [mode]:
+         * - [NodeConnectionMode.TLS_ONLY] (TLS First): Tier 1 encrypted TLS gRPC -> Tier 2 community plaintext gRPC -> Tier 3 REST.
+         * - [NodeConnectionMode.AUTOMATIC_SCAN]: community plaintext gRPC -> TLS gRPC -> REST.
+         * - [NodeConnectionMode.CUSTOM]: custom gRPC endpoint only -> REST.
+         */
+        fun planEndpointOrder(
+            mode: NodeConnectionMode,
+            tlsEndpoints: List<NodeEndpoint>,
+            communityEndpoints: List<NodeEndpoint>,
+            customEndpoint: NodeEndpoint? = null,
+        ): List<NodeEndpoint> = when (mode) {
+            NodeConnectionMode.TLS_ONLY -> (tlsEndpoints.filter { it.useTls } + communityEndpoints.filter { !it.useTls }).distinctBy { it.key }
+            NodeConnectionMode.AUTOMATIC_SCAN -> (communityEndpoints.filter { !it.useTls } + tlsEndpoints.filter { it.useTls }).distinctBy { it.key }
+            NodeConnectionMode.CUSTOM -> listOfNotNull(customEndpoint)
+        }
     }
 }

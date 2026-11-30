@@ -15,6 +15,7 @@ import com.kaspakinetic.wallet.core.model.FiatCurrency
 import com.kaspakinetic.wallet.core.model.KasFormat
 import com.kaspakinetic.wallet.core.model.KaspaNetwork
 import com.kaspakinetic.wallet.core.model.NodeConfig
+import com.kaspakinetic.wallet.core.model.NodeConnectionMode
 import com.kaspakinetic.wallet.core.model.TxDirection
 import com.kaspakinetic.wallet.core.model.WalletRecord
 import com.kaspakinetic.wallet.core.model.WalletTx
@@ -101,6 +102,7 @@ class WalletDataRepository(context: Context) {
         val contactsJson = stringPreferencesKey("contacts_json")
         val txNotesJson = stringPreferencesKey("tx_notes_json")
         val nodeConfigJson = stringPreferencesKey("node_config_json")
+        val nodeModeMigratedV101 = booleanPreferencesKey("node_mode_migrated_v101")
         val fiatCurrency = stringPreferencesKey("fiat_currency")
         val kasOnlyPrivacy = booleanPreferencesKey("kas_only_privacy")
         val hideBalances = booleanPreferencesKey("hide_balances")
@@ -140,9 +142,13 @@ class WalletDataRepository(context: Context) {
         val notes = prefs[Keys.txNotesJson]?.let { raw ->
             runCatching { json.decodeFromString<Map<String, String>>(raw) }.getOrNull()
         } ?: emptyMap()
-        val nodeConfig = prefs[Keys.nodeConfigJson]?.let { raw ->
+        val rawNodeConfig = prefs[Keys.nodeConfigJson]?.let { raw ->
             runCatching { json.decodeFromString<NodeConfig>(raw) }.getOrNull()
         } ?: NodeConfig()
+        val nodeConfig = migrateNodeConfigForV101(
+            current = rawNodeConfig,
+            alreadyMigrated = prefs[Keys.nodeModeMigratedV101] == true,
+        ).first
         val currency = prefs[Keys.fiatCurrency]?.let { code ->
             FiatCurrency.entries.firstOrNull { it.code == code }
         } ?: defaultCurrencyForSystem()
@@ -384,7 +390,31 @@ class WalletDataRepository(context: Context) {
     suspend fun setNodeConfig(config: NodeConfig) {
         appContext.walletMetaDataStore.edit { prefs ->
             prefs[Keys.nodeConfigJson] = json.encodeToString(config)
+            prefs[Keys.nodeModeMigratedV101] = true
         }
+    }
+
+    /**
+     * One-time `v1.0.0 -> v1.0.1` node default migration:
+     * Migrates users who had the old `v1.0.0` `AUTOMATIC_SCAN` default to the new recommended
+     * `TLS_ONLY` ("TLS First (Auto Fallback)") default once, preserving `CUSTOM` node settings
+     * and never overriding manual mode changes afterward.
+     */
+    suspend fun migrateNodeModeDefaultForV101IfNeeded(): Boolean {
+        var didMigrate = false
+        appContext.walletMetaDataStore.edit { prefs ->
+            if (prefs[Keys.nodeModeMigratedV101] == true) return@edit
+            val current = prefs[Keys.nodeConfigJson]?.let { raw ->
+                runCatching { json.decodeFromString<NodeConfig>(raw) }.getOrNull()
+            } ?: NodeConfig()
+            val (migrated, changed) = migrateNodeConfigForV101(current, alreadyMigrated = false)
+            if (changed) {
+                prefs[Keys.nodeConfigJson] = json.encodeToString(migrated)
+                didMigrate = true
+            }
+            prefs[Keys.nodeModeMigratedV101] = true
+        }
+        return didMigrate
     }
 
     suspend fun setFiatCurrency(currency: FiatCurrency) {
@@ -755,6 +785,28 @@ class WalletDataRepository(context: Context) {
             if (raw.isEmpty()) return ""
             val needsQuotes = raw.contains(',') || raw.contains('"') || raw.contains('\n') || raw.contains('\r')
             return if (needsQuotes) "\"${raw.replace("\"", "\"\"")}\"" else raw
+        }
+
+        /**
+         * Pure one-time `v1.0.0 -> v1.0.1` node connection mode migration rule:
+         * - If [alreadyMigrated] is true: never modifies [current] (preserves user's manual selection).
+         * - If [alreadyMigrated] is false and effective mode is [NodeConnectionMode.AUTOMATIC_SCAN]:
+         *   migrates to [NodeConnectionMode.TLS_ONLY] (TLS First with auto fallback).
+         * - Preserves [NodeConnectionMode.CUSTOM] host/port/TLS and existing [NodeConnectionMode.TLS_ONLY].
+         */
+        fun migrateNodeConfigForV101(
+            current: NodeConfig,
+            alreadyMigrated: Boolean,
+        ): Pair<NodeConfig, Boolean> {
+            if (alreadyMigrated) return current to false
+            return when (current.effectiveConnectionMode) {
+                NodeConnectionMode.AUTOMATIC_SCAN -> current.copy(
+                    connectionMode = NodeConnectionMode.TLS_ONLY,
+                    useCustomNode = false,
+                ) to true
+                NodeConnectionMode.CUSTOM,
+                NodeConnectionMode.TLS_ONLY -> current to false
+            }
         }
 
         private fun defaultCurrencyForSystem(): FiatCurrency {

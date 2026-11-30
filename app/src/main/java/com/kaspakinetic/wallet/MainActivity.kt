@@ -338,9 +338,7 @@ private fun KaspaKineticAppRoot(
             }
             com.kaspakinetic.wallet.core.security.AuthPolicyDecision.FAIL_CLOSED_BIOMETRIC_UNAVAILABLE -> {
                 // HW-01: Fail closed! Never authorize silently when biometrics are enabled but unavailable.
-                walletViewModel.showMessage(
-                    "Biometric authentication is enabled but unavailable on this device. Set a 6-digit PIN in Settings or restore biometrics before signing.",
-                )
+                walletViewModel.showMessage(walletStrings.biometricUnavailableSigningError)
             }
             com.kaspakinetic.wallet.core.security.AuthPolicyDecision.ALLOW_UNPROTECTED -> {
                 onAuthorized()
@@ -601,6 +599,7 @@ private fun KaspaKineticAppRoot(
                     walletState = walletState,
                     onOpenDrawer = { drawerVisible = true },
                     onOpenNodeStatus = { showNodeStatusSheet = true },
+                    onDismissTlsPlaintextFallbackBanner = { walletViewModel.dismissTlsPlaintextFallbackBanner() },
                     onToggleHideBalances = { walletViewModel.toggleHideBalances() },
                     onRefresh = { walletViewModel.refreshWallet() },
                     onOpenQrScanner = {

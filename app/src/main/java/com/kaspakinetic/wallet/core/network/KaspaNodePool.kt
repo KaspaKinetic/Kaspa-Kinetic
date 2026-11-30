@@ -205,7 +205,12 @@ class KaspaNodePool(
      *    `node.kaspium.io:443 (TLS)` so Live gRPC connects right away while community discovery
      *    continues asynchronously in the background.
      */
-    suspend fun getPreferredEndpoint(
+    /**
+     * Returns the lowest-latency verified community plaintext gRPC node (`:16110` / `:16210`)
+     * via DNS seeds & P2P gossip without falling back to TLS endpoints.
+     * Used directly as Tier 2 fallback when Tier 1 TLS gRPC is unavailable in `TLS_ONLY` (TLS First) mode.
+     */
+    suspend fun getPreferredCommunityEndpoint(
         network: KaspaNetwork,
         excludeKeys: Set<String> = emptySet(),
     ): NodeEndpoint? {
@@ -214,7 +219,7 @@ class KaspaNodePool(
             .firstOrNull { it.key !in excludeKeys }
         if (existing != null) return existing
 
-        // Start background discovery if not already running; race up to ~4s for first verified :16110 node
+        // Start background discovery if not already running; race up to ~4s for first verified community node
         launchBackgroundScan(network, force = false)
 
         val deadlineMs = System.currentTimeMillis() + COLD_START_COMMUNITY_RACE_MS
@@ -230,10 +235,15 @@ class KaspaNodePool(
             delay(150L)
         }
 
-        // One final check in case a node landed right at the deadline
-        val afterRace = rankedActiveEndpoints(network, includeTlsFallback = false, nowMs = System.currentTimeMillis())
+        return rankedActiveEndpoints(network, includeTlsFallback = false, nowMs = System.currentTimeMillis())
             .firstOrNull { it.key !in excludeKeys }
-        if (afterRace != null) return afterRace
+    }
+
+    suspend fun getPreferredEndpoint(
+        network: KaspaNetwork,
+        excludeKeys: Set<String> = emptySet(),
+    ): NodeEndpoint? {
+        getPreferredCommunityEndpoint(network, excludeKeys)?.let { return it }
 
         // Hybrid TLS firewall fallback: try toccata.kaspium.io:443 and node.kaspium.io:443 before REST!
         val fallback = tlsFallbackEndpoints(network).firstOrNull { fb ->

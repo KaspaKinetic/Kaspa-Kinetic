@@ -269,8 +269,7 @@ fun CreateCovenantScreen(
             com.kaspakinetic.wallet.core.crypto.KaspaCrypto.bytesToHex(dec.payload)
                 .equals(ownerPubKeyHex, ignoreCase = true)
     }
-    val ownAddressSeparationWarning =
-        "Using your own address is not recommended — use an independent wallet/seed for real protection."
+    val ownAddressSeparationWarning = s.covOwnAddressWarning
 
     val hasRequiredAddresses = when (templateId) {
         CovenantTemplateId.CLAWBACK_VAULT -> recoveryAddress.isNotBlank()
@@ -666,7 +665,7 @@ fun CreateCovenantScreen(
                                             )
                                             Spacer(Modifier.height(6.dp))
                                             Text(
-                                                text = "Spend limit resets on a rolling window after this period passes without spends or top-ups.",
+                                                text = s.covDailyRollingWindowCreateHint,
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = glassSecondaryContentColor(),
                                             )
@@ -865,7 +864,7 @@ fun CreateCovenantScreen(
                                             )
                                             Spacer(Modifier.height(8.dp))
                                             Text(
-                                                text = "Use the in-app Top Up action to add funds toward your goal. External deposits sent straight to the vault address do not count toward the bound goal balance (and can be rescued after the fallback unlock).",
+                                                text = s.covGoalExternalDepositHint,
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = glassSecondaryContentColor(),
                                             )
@@ -913,14 +912,14 @@ fun CreateCovenantScreen(
                                             )
                                             Spacer(Modifier.height(10.dp))
                                             Text(
-                                                text = "${s.covSubscriptionShareHint} Minimum payout: 0.02 $unit. Catch-up schedule: missed cycles can be claimed sequentially one interval at a time.",
+                                                text = "${s.covSubscriptionShareHint} ${safeFormatLocalized(s.covSubscriptionRolloverHintFmt, unit)}",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = glassSecondaryContentColor(),
                                             )
                                             if (allowanceKas.isNotBlank() && kasToSompiOrZero(allowanceKas) < CovenantCompiler.MIN_RECURRING_ALLOWANCE_SOMPI) {
                                                 Spacer(Modifier.height(6.dp))
                                                 Text(
-                                                    text = "Allowance per cycle must be at least 0.02 $unit.",
+                                                    text = safeFormatLocalized(s.covSubscriptionMinAllowanceErrorFmt, unit),
                                                     style = MaterialTheme.typography.labelSmall,
                                                     fontWeight = FontWeight.SemiBold,
                                                     color = MaterialTheme.colorScheme.error,
@@ -1613,7 +1612,7 @@ fun CovenantDetailScreen(
                                     modifier = Modifier.size(19.dp),
                                 )
                                 Text(
-                                    text = LegacyV1ExitReconstructor.LEGACY_V1_BANNER_MESSAGE,
+                                    text = s.covLegacyV1Banner,
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.SemiBold,
                                     color = Color(0xFFF39C12),
@@ -1790,7 +1789,7 @@ fun CovenantDetailScreen(
                                     )
                                     if (!covenant.isLegacyV1) {
                                         Text(
-                                            text = "Rolling window: resets after a full window with no spends or top-ups.",
+                                            text = s.covDailyRollingWindowDetailHint,
                                             style = MaterialTheme.typography.labelSmall,
                                             color = glassSecondaryContentColor(),
                                         )
@@ -2230,7 +2229,7 @@ fun CovenantDetailScreen(
                                     }
                                     Text(
                                         text = if (covenant.templateId == CovenantTemplateId.DEAD_MANS_SWITCH) {
-                                            "${s.covTopUpNote} Topping up also resets the inactivity timer."
+                                            "${s.covTopUpNote} ${s.covDmsTopUpResetsTimerHint}"
                                         } else {
                                             s.covTopUpNote
                                         },

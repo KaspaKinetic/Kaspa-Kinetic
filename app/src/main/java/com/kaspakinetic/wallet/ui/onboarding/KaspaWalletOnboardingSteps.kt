@@ -2198,8 +2198,8 @@ fun NodeConfigEditorBody(
             ),
             Triple(
                 NodeConnectionMode.AUTOMATIC_SCAN,
-                "${walletStrings.nodeModeAutoScanTitle} (Advanced • Plaintext)",
-                "${walletStrings.nodeModeAutoScanDesc} Warning: community gRPC nodes use unencrypted plaintext transport.",
+                walletStrings.nodeModeAutoScanTitle,
+                walletStrings.nodeModeAutoScanDesc,
             ),
             Triple(
                 NodeConnectionMode.CUSTOM,

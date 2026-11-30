@@ -1475,7 +1475,7 @@ private fun SharedPassRecipientCard(
                         modifier = Modifier.size(15.dp),
                     )
                     Text(
-                        text = com.kaspakinetic.wallet.core.covenants.LegacyV1ExitReconstructor.LEGACY_V1_BANNER_MESSAGE,
+                        text = s.covLegacyV1Banner,
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = Color(0xFFF39C12),

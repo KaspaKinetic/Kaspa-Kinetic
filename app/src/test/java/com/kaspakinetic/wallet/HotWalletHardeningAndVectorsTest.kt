@@ -522,4 +522,143 @@ class HotWalletHardeningAndVectorsTest {
             assertFalse("BIP-340 vec #$idx mutated sig must fail", KaspaCrypto.verifySchnorr(pub, KaspaCrypto.hexToBytes(v.msg), badSig))
         }
     }
+
+    // =========================================================================
+    // 7. v1.0.1 Three-Tier Node Fallback, One-Time Migration & 12-Language Audit
+    // =========================================================================
+
+    @Test
+    fun v101_threeTierNodeFallbackOrder_oneTimeMigration_and12LanguageCoverage() = runBlocking {
+        // 1. Three-tier failover order: Tier 1 encrypted TLS gRPC -> Tier 2 community plaintext gRPC -> Tier 3 REST (empty gRPC list)
+        val tls1 = com.kaspakinetic.wallet.core.model.NodeEndpoint("toccata.kaspium.io", 443, useTls = true)
+        val tls2 = com.kaspakinetic.wallet.core.model.NodeEndpoint("node.kaspium.io", 443, useTls = true)
+        val comm1 = com.kaspakinetic.wallet.core.model.NodeEndpoint("198.51.100.10", 16110, useTls = false)
+        val comm2 = com.kaspakinetic.wallet.core.model.NodeEndpoint("198.51.100.11", 16110, useTls = false)
+        val customEp = com.kaspakinetic.wallet.core.model.NodeEndpoint("192.168.1.50", 16110, useTls = false)
+
+        val tlsFirstPlan = OkHttpKaspaNetworkGateway.planEndpointOrder(
+            mode = NodeConnectionMode.TLS_ONLY,
+            tlsEndpoints = listOf(tls1, tls2),
+            communityEndpoints = listOf(comm1, comm2),
+        )
+        assertEquals(listOf(tls1, tls2, comm1, comm2), tlsFirstPlan)
+
+        val autoScanPlan = OkHttpKaspaNetworkGateway.planEndpointOrder(
+            mode = NodeConnectionMode.AUTOMATIC_SCAN,
+            tlsEndpoints = listOf(tls1, tls2),
+            communityEndpoints = listOf(comm1, comm2),
+        )
+        assertEquals(listOf(comm1, comm2, tls1, tls2), autoScanPlan)
+
+        val customPlan = OkHttpKaspaNetworkGateway.planEndpointOrder(
+            mode = NodeConnectionMode.CUSTOM,
+            tlsEndpoints = listOf(tls1, tls2),
+            communityEndpoints = listOf(comm1, comm2),
+            customEndpoint = customEp,
+        )
+        assertEquals(listOf(customEp), customPlan)
+
+        // Verify live OkHttpKaspaNetworkGateway.resolveEndpointSequenceForTest with pre-seeded community nodes:
+        // Tier 1 TLS endpoints ALWAYS precede Tier 2 community plaintext endpoints!
+        val pool = com.kaspakinetic.wallet.core.network.KaspaNodePool(
+            cacheStore = com.kaspakinetic.wallet.core.network.InMemoryNodePoolCacheStore(),
+        )
+        pool.recordSuccess(KaspaNetwork.MAINNET, comm1, latencyMs = 25L, isSynced = true, isUtxoIndexed = true)
+        pool.recordSuccess(KaspaNetwork.MAINNET, comm2, latencyMs = 45L, isSynced = true, isUtxoIndexed = true)
+        val gateway = OkHttpKaspaNetworkGateway(nodePool = pool)
+        val mainnetTlsFirstSeq = gateway.resolveEndpointSequenceForTest(
+            NodeConfig(network = KaspaNetwork.MAINNET, connectionMode = NodeConnectionMode.TLS_ONLY),
+            maxSteps = 4,
+        )
+        assertEquals("Expected 2 Tier-1 TLS + 2 Tier-2 community endpoints", 4, mainnetTlsFirstSeq.size)
+        assertTrue("First 2 attempts MUST be Tier 1 encrypted TLS gRPC", mainnetTlsFirstSeq[0].useTls && mainnetTlsFirstSeq[1].useTls)
+        assertFalse("Attempt 3 MUST fall back to Tier 2 community plaintext gRPC before REST", mainnetTlsFirstSeq[2].useTls)
+        assertEquals(comm1.key, mainnetTlsFirstSeq[2].key)
+        assertFalse("Attempt 4 MUST try next Tier 2 community plaintext gRPC before REST", mainnetTlsFirstSeq[3].useTls)
+        assertEquals(comm2.key, mainnetTlsFirstSeq[3].key)
+
+        // 2. One-time v1.0.0 -> v1.0.1 node default migration
+        val oldV100Auto = NodeConfig(network = KaspaNetwork.MAINNET, connectionMode = NodeConnectionMode.AUTOMATIC_SCAN)
+        val (migratedAuto, changedAuto) = com.kaspakinetic.wallet.data.repository.WalletDataRepository.migrateNodeConfigForV101(
+            current = oldV100Auto,
+            alreadyMigrated = false,
+        )
+        assertTrue("Old v1.0.0 AUTOMATIC_SCAN default must migrate once", changedAuto)
+        assertEquals(NodeConnectionMode.TLS_ONLY, migratedAuto.effectiveConnectionMode)
+
+        // Custom node config MUST be preserved untouched!
+        val customCfg = NodeConfig(
+            network = KaspaNetwork.MAINNET,
+            connectionMode = NodeConnectionMode.CUSTOM,
+            useCustomNode = true,
+            customGrpcHostPort = "192.168.1.50:16110",
+            customGrpcUseTls = false,
+        )
+        val (migratedCustom, changedCustom) = com.kaspakinetic.wallet.data.repository.WalletDataRepository.migrateNodeConfigForV101(
+            current = customCfg,
+            alreadyMigrated = false,
+        )
+        assertFalse("CUSTOM node must NEVER be overwritten by migration", changedCustom)
+        assertEquals(customCfg, migratedCustom)
+
+        // After one-time flag is set, manually switching back to AUTOMATIC_SCAN persists!
+        val (postMigrationAuto, changedAfter) = com.kaspakinetic.wallet.data.repository.WalletDataRepository.migrateNodeConfigForV101(
+            current = oldV100Auto,
+            alreadyMigrated = true,
+        )
+        assertFalse("Once migrated, user's manual switch back to AUTOMATIC_SCAN must persist", changedAfter)
+        assertEquals(NodeConnectionMode.AUTOMATIC_SCAN, postMigrationAuto.effectiveConnectionMode)
+
+        // 3. All 12 locales resolve every newly added/updated v1.0.1 string cleanly with zero English fallback leaks
+        val en = com.kaspakinetic.wallet.ui.locale.KaspaWalletStrings()
+        val allLocales = listOf(
+            java.util.Locale.ENGLISH,
+            java.util.Locale("es"),
+            java.util.Locale.SIMPLIFIED_CHINESE,
+            java.util.Locale.TRADITIONAL_CHINESE,
+            java.util.Locale.JAPANESE,
+            java.util.Locale.KOREAN,
+            java.util.Locale.FRENCH,
+            java.util.Locale.GERMAN,
+            java.util.Locale("pt"),
+            java.util.Locale("ru"),
+            java.util.Locale("ar"),
+            java.util.Locale("fil"),
+        )
+        for (loc in allLocales) {
+            val s = com.kaspakinetic.wallet.ui.locale.resolveKaspaWalletStrings(loc)
+            val checked = listOf(
+                "covIntroRecurringWhat" to (s.covIntroRecurringWhat to en.covIntroRecurringWhat),
+                "nodeModeTlsOnlyTitle" to (s.nodeModeTlsOnlyTitle to en.nodeModeTlsOnlyTitle),
+                "nodeModeTlsOnlyDesc" to (s.nodeModeTlsOnlyDesc to en.nodeModeTlsOnlyDesc),
+                "nodeModeAutoScanTitle" to (s.nodeModeAutoScanTitle to en.nodeModeAutoScanTitle),
+                "nodeModeAutoScanDesc" to (s.nodeModeAutoScanDesc to en.nodeModeAutoScanDesc),
+                "tlsPlaintextFallbackTitle" to (s.tlsPlaintextFallbackTitle to en.tlsPlaintextFallbackTitle),
+                "tlsPlaintextFallbackBody" to (s.tlsPlaintextFallbackBody to en.tlsPlaintextFallbackBody),
+                "pinLockoutWaitFmt" to (s.pinLockoutWaitFmt to en.pinLockoutWaitFmt),
+                "biometricUnavailableSigningError" to (s.biometricUnavailableSigningError to en.biometricUnavailableSigningError),
+                "biometricUnavailableSeedError" to (s.biometricUnavailableSeedError to en.biometricUnavailableSeedError),
+                "biometricVerifyContextError" to (s.biometricVerifyContextError to en.biometricVerifyContextError),
+                "seedRevealFailedError" to (s.seedRevealFailedError to en.seedRevealFailedError),
+                "covOwnAddressWarning" to (s.covOwnAddressWarning to en.covOwnAddressWarning),
+                "covDailyRollingWindowCreateHint" to (s.covDailyRollingWindowCreateHint to en.covDailyRollingWindowCreateHint),
+                "covDailyRollingWindowDetailHint" to (s.covDailyRollingWindowDetailHint to en.covDailyRollingWindowDetailHint),
+                "covGoalExternalDepositHint" to (s.covGoalExternalDepositHint to en.covGoalExternalDepositHint),
+                "covSubscriptionRolloverHintFmt" to (s.covSubscriptionRolloverHintFmt to en.covSubscriptionRolloverHintFmt),
+                "covSubscriptionMinAllowanceErrorFmt" to (s.covSubscriptionMinAllowanceErrorFmt to en.covSubscriptionMinAllowanceErrorFmt),
+                "covDmsTopUpResetsTimerHint" to (s.covDmsTopUpResetsTimerHint to en.covDmsTopUpResetsTimerHint),
+                "covLegacyV1Banner" to (s.covLegacyV1Banner to en.covLegacyV1Banner),
+            )
+            for ((key, pair) in checked) {
+                assertTrue("[$loc] $key must not be blank", pair.first.isNotBlank())
+                if (loc != java.util.Locale.ENGLISH) {
+                    assertFalse("[$loc] $key must be translated (found English fallback)", pair.first == pair.second)
+                }
+            }
+            // Verify formatted strings do not throw
+            assertTrue(com.kaspakinetic.wallet.ui.locale.safeFormatLocalized(s.pinLockoutWaitFmt, "30s").contains("30s"))
+            assertTrue(com.kaspakinetic.wallet.ui.locale.safeFormatLocalized(s.covSubscriptionRolloverHintFmt, "KAS").contains("KAS"))
+            assertTrue(com.kaspakinetic.wallet.ui.locale.safeFormatLocalized(s.covSubscriptionMinAllowanceErrorFmt, "KAS").contains("KAS"))
+        }
+    }
 }
