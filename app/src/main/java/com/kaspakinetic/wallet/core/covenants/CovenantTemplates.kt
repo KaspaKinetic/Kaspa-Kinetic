@@ -740,6 +740,49 @@ object CovenantCompiler {
             op(KaspaOpcodes.OP_VERIFY)
         }
 
+        // SH-04 (Keyless anti-skim): allow extra sponsor-change outputs ONLY when 0 sompi is deducted from inputs[0];
+        // whenever any fee (<= maxFee) is deducted from the covenant UTXO, strictly pin tx.outputs.length == 1.
+        fun KaspaScriptBuilder.emitRequireKeylessSingleOutputNoSkim(maxFee: Long) {
+            pushInt(0L)
+            op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
+            pushInt(0L)
+            op(KaspaOpcodes.OP_TXINPUTAMOUNT)
+            op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
+            op(KaspaOpcodes.OP_NOTIF)
+            op(KaspaOpcodes.OP_TXOUTPUTCOUNT)
+            pushInt(1L)
+            op(KaspaOpcodes.OP_NUMEQUALVERIFY)
+            emitRequireSingleOutputConservation(maxFee)
+            op(KaspaOpcodes.OP_ENDIF)
+        }
+
+        // SH-04 (Keyless anti-skim, 2-output loop): allow extra sponsor-change outputs ONLY when 0 sompi is deducted
+        // from inputs[0]; whenever any fee (<= maxFee) is deducted from the covenant UTXO, strictly pin tx.outputs.length == 2.
+        fun KaspaScriptBuilder.emitRequireKeylessTwoOutputNoSkim(maxFee: Long) {
+            pushInt(0L)
+            op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
+            pushInt(1L)
+            op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
+            op(KaspaOpcodes.OP_ADD)
+            op(KaspaOpcodes.OP_DUP)
+            pushInt(0L)
+            op(KaspaOpcodes.OP_TXINPUTAMOUNT)
+            op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
+            op(KaspaOpcodes.OP_IF)
+            op(KaspaOpcodes.OP_DROP)
+            op(KaspaOpcodes.OP_ELSE)
+            op(KaspaOpcodes.OP_TXOUTPUTCOUNT)
+            pushInt(2L)
+            op(KaspaOpcodes.OP_NUMEQUALVERIFY)
+            pushInt(maxFee)
+            op(KaspaOpcodes.OP_ADD)
+            pushInt(0L)
+            op(KaspaOpcodes.OP_TXINPUTAMOUNT)
+            op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
+            op(KaspaOpcodes.OP_VERIFY)
+            op(KaspaOpcodes.OP_ENDIF)
+        }
+
         // Wrap raw redeem script bytes on top of stack into versioned P2SH SPK (`00 00 aa 20 <blake2b> 87`)
         fun KaspaScriptBuilder.emitWrapVersionedP2sh() {
             op(KaspaOpcodes.OP_BLAKE2B)
@@ -976,7 +1019,7 @@ object CovenantCompiler {
                             op(KaspaOpcodes.OP_TXOUTPUTSPK)
                             pushData(heirSpk)
                             op(KaspaOpcodes.OP_EQUALVERIFY)
-                            emitRequireSingleOutputConservation(MAX_KEYLESS_FEE_SOMPI)
+                            emitRequireKeylessSingleOutputNoSkim(MAX_KEYLESS_FEE_SOMPI)
                             emitRequireBoundTerminalClose()
                             op(KaspaOpcodes.OP_TRUE)
                         },
@@ -1002,7 +1045,10 @@ object CovenantCompiler {
                             require(this.activeInputIndex == 0);
                             require(this.ageDaa >= inactivityDaa);
                             require(tx.outputs[0].scriptPubKey == heirSpk);
-                            require(tx.outputs[0].value + $MAX_KEYLESS_FEE_SOMPI >= tx.inputs[0].value);
+                            if (tx.outputs[0].value < tx.inputs[0].value) {
+                                require(tx.outputs.length == 1);
+                                require(tx.outputs[0].value + $MAX_KEYLESS_FEE_SOMPI >= tx.inputs[0].value);
+                            }
                             require(OpAuthOutputCount(0) == 0);
                             require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 0);
                         }
@@ -1050,8 +1096,9 @@ object CovenantCompiler {
                     scriptBuilder.op(KaspaOpcodes.OP_DROP)
                 }
 
-                // Shared continuation-vs-terminal verifier for DailySpendLimit.
-                // Expects stack: [scriptSuffix (S), ownerSig, oldSpent8, newSpent] (with 0 < out0 && newSpent <= cap already verified)
+                // Shared continuation-vs-terminal verifier for DailySpendLimit (V2-DSL-01 strict total outflow accounting).
+                // Expects stack: [scriptSuffix (S), ownerSig, oldSpent8, baseSpent]
+                //   where baseSpent = oldSpent (spendWithinLimit) or 0 (spendAfterReset after CSV).
                 // Leaves stack: [ownerSig]
                 fun KaspaScriptBuilder.emitDailyContinuationOrTerminal() {
                     pushInt(0L)
@@ -1059,10 +1106,27 @@ object CovenantCompiler {
                     pushInt(0L)
                     op(KaspaOpcodes.OP_GREATERTHAN)
                     op(KaspaOpcodes.OP_IF)
-                    // Continuation branch: authenticate current SPK (oldSpent8) & outputs[1] SPK (newSpent8),
-                    // enforce KIP-20 singleton at contIdx=1 and two-output value conservation.
+                    // Continuation branch:
+                    // 1. KIP-20 singleton continuation at outputs[1] (also guarantees outputs.length >= 2)
+                    // 2. outflow = inputs[0].value - outputs[1].value; require outflow > 0 (outputs[1].value < inputs[0].value)
+                    // 3. newSpent = baseSpent + outflow; require newSpent <= dailyCap (100% of sompi leaving vault counts 1-for-1!)
+                    // 4. Authenticate inputs[0].spk (oldSpent8) & outputs[1].spk (newSpent8)
                     emitRequireBoundSingletonContinuation(1L)
-                    emitRequireTwoOutputConservation(MAX_PROTECTED_FEE_SOMPI)
+                    pushInt(0L)
+                    op(KaspaOpcodes.OP_TXINPUTAMOUNT)
+                    pushInt(1L)
+                    op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
+                    op(KaspaOpcodes.OP_SUB) // [S, ownerSig, oldSpent8, baseSpent, outflow]
+                    op(KaspaOpcodes.OP_DUP)
+                    pushInt(0L)
+                    op(KaspaOpcodes.OP_GREATERTHAN)
+                    op(KaspaOpcodes.OP_VERIFY)
+                    op(KaspaOpcodes.OP_ADD) // [S, ownerSig, oldSpent8, newSpent]
+                    op(KaspaOpcodes.OP_DUP)
+                    pushInt(cap)
+                    op(KaspaOpcodes.OP_LESSTHANOREQUAL)
+                    op(KaspaOpcodes.OP_VERIFY)
+
                     pushInt(3L)
                     op(KaspaOpcodes.OP_PICK) // [S, ownerSig, oldSpent8, newSpent, S]
                     pushInt(2L)
@@ -1090,18 +1154,24 @@ object CovenantCompiler {
                     op(KaspaOpcodes.OP_TXOUTPUTSPK)
                     op(KaspaOpcodes.OP_EQUALVERIFY) // [ownerSig]
                     op(KaspaOpcodes.OP_ELSE)
-                    // Terminal close: drop [S, oldSpent8, newSpent], enforce bound terminal close + single-output conservation
-                    // (newSpent <= cap already guarantees outputs[0].value <= remaining/dailyCap!)
-                    op(KaspaOpcodes.OP_2DROP) // [S, ownerSig]
+                    // Terminal close: bound terminal close + baseSpent + inputs[0].value <= dailyCap
+                    // Checked overflow-safely as (dailyCap - baseSpent) >= inputs[0].value!
+                    emitRequireBoundTerminalClose()
+                    pushInt(cap)
+                    op(KaspaOpcodes.OP_SWAP)
+                    op(KaspaOpcodes.OP_SUB) // [S, ownerSig, oldSpent8, cap - baseSpent]
+                    pushInt(0L)
+                    op(KaspaOpcodes.OP_TXINPUTAMOUNT)
+                    op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
+                    op(KaspaOpcodes.OP_VERIFY) // [S, ownerSig, oldSpent8]
+                    op(KaspaOpcodes.OP_DROP) // [S, ownerSig]
                     op(KaspaOpcodes.OP_SWAP)
                     op(KaspaOpcodes.OP_DROP) // [ownerSig]
-                    emitRequireBoundTerminalClose()
-                    emitRequireSingleOutputConservation(MAX_PROTECTED_FEE_SOMPI)
                     op(KaspaOpcodes.OP_ENDIF)
                 }
 
-                // Factored KCC-01 dispatch for DailySpendLimit: shares continuation/terminal & cap verification
-                // across tagSpend and tagResetSpend, keeping redeemScript ~380 bytes (well below 520 B)!
+                // Factored KCC-01 dispatch for DailySpendLimit: shares continuation/terminal & outflow cap verification
+                // across tagSpend and tagResetSpend, keeping redeemScript ~340 bytes (well below 520 B)!
                 scriptBuilder.apply {
                     op(KaspaOpcodes.OP_DUP)
                     pushData(tagSpend)
@@ -1115,30 +1185,17 @@ object CovenantCompiler {
                     pushData(tagSpend)
                     op(KaspaOpcodes.OP_EQUAL)
                     op(KaspaOpcodes.OP_IF)
-                    // spendWithinLimit: newSpent = oldSpent + outputs[0].value
+                    // spendWithinLimit: baseSpent = oldSpent
                     op(KaspaOpcodes.OP_DUP)
                     op(KaspaOpcodes.OP_BIN2NUM)
-                    pushInt(0L)
-                    op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
-                    op(KaspaOpcodes.OP_ADD)
                     op(KaspaOpcodes.OP_ELSE)
-                    // spendAfterReset: rolling CSV reset after windowDaa blocks without spend/top-up
+                    // spendAfterReset: rolling CSV reset after windowDaa blocks; baseSpent = 0
                     pushInt(windowDaa)
                     op(KaspaOpcodes.OP_CHECKSEQUENCEVERIFY)
                     pushInt(0L)
-                    op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
                     op(KaspaOpcodes.OP_ENDIF)
-                    // Shared verification for spendWithinLimit & spendAfterReset: [S, ownerSig, oldSpent8, newSpent]
+                    // Shared verification for spendWithinLimit & spendAfterReset: [S, ownerSig, oldSpent8, baseSpent]
                     emitRequireInputIndexZero()
-                    pushInt(0L)
-                    op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
-                    pushInt(0L)
-                    op(KaspaOpcodes.OP_GREATERTHAN)
-                    op(KaspaOpcodes.OP_VERIFY)
-                    op(KaspaOpcodes.OP_DUP)
-                    pushInt(cap)
-                    op(KaspaOpcodes.OP_LESSTHANOREQUAL)
-                    op(KaspaOpcodes.OP_VERIFY)
                     emitDailyContinuationOrTerminal()
                     pushData(ownerPk)
                     op(KaspaOpcodes.OP_CHECKSIG)
@@ -1190,40 +1247,40 @@ object CovenantCompiler {
                         int spentInWindow, // 9-byte canonical prefix [0x08][u64_le spentInWindow]
                         int fullWithdrawUnlock
                     ) {
+                        // Strict total-outflow accounting: 100% of sompi leaving inputs[0] counts 1-for-1 against dailyCap.
                         entry spendWithinLimit(byte[] scriptSuffix, sig ownerSig) {
                             require(this.activeInputIndex == 0);
-                            require(tx.outputs[0].value > 0);
-                            int newSpent = spentInWindow + tx.outputs[0].value;
-                            require(newSpent <= dailyCap);
                             if (OpAuthOutputCount(0) > 0) {
                                 require(OpAuthOutputCount(0) == 1 && OpAuthOutputIdx(0, 0) == 1);
                                 require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 1);
-                                require(tx.outputs[0].value + tx.outputs[1].value + $MAX_PROTECTED_FEE_SOMPI >= tx.inputs[0].value);
+                                int outflow = tx.inputs[0].value - tx.outputs[1].value;
+                                require(outflow > 0);
+                                int newSpent = spentInWindow + outflow;
+                                require(newSpent <= dailyCap);
                                 require(tx.inputs[0].scriptPubKey == p2sh(blake2b(0x08 + num2bin(spentInWindow, 8) + scriptSuffix)));
                                 require(tx.outputs[1].scriptPubKey == p2sh(blake2b(0x08 + num2bin(newSpent, 8) + scriptSuffix)));
                             } else {
                                 require(OpAuthOutputCount(0) == 0);
                                 require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 0);
-                                require(tx.outputs[0].value + $MAX_PROTECTED_FEE_SOMPI >= tx.inputs[0].value);
+                                require(spentInWindow + tx.inputs[0].value <= dailyCap);
                             }
                             require(checkSig(ownerSig, ownerKey));
                         }
                         entry spendAfterReset(byte[] scriptSuffix, sig ownerSig) {
                             require(this.activeInputIndex == 0);
                             require(this.ageDaa >= windowDaa);
-                            require(tx.outputs[0].value > 0);
-                            int newSpent = tx.outputs[0].value;
-                            require(newSpent <= dailyCap);
                             if (OpAuthOutputCount(0) > 0) {
                                 require(OpAuthOutputCount(0) == 1 && OpAuthOutputIdx(0, 0) == 1);
                                 require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 1);
-                                require(tx.outputs[0].value + tx.outputs[1].value + $MAX_PROTECTED_FEE_SOMPI >= tx.inputs[0].value);
+                                int outflow = tx.inputs[0].value - tx.outputs[1].value;
+                                require(outflow > 0);
+                                require(outflow <= dailyCap);
                                 require(tx.inputs[0].scriptPubKey == p2sh(blake2b(0x08 + num2bin(spentInWindow, 8) + scriptSuffix)));
-                                require(tx.outputs[1].scriptPubKey == p2sh(blake2b(0x08 + num2bin(newSpent, 8) + scriptSuffix)));
+                                require(tx.outputs[1].scriptPubKey == p2sh(blake2b(0x08 + num2bin(outflow, 8) + scriptSuffix)));
                             } else {
                                 require(OpAuthOutputCount(0) == 0);
                                 require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 0);
-                                require(tx.outputs[0].value + $MAX_PROTECTED_FEE_SOMPI >= tx.inputs[0].value);
+                                require(tx.inputs[0].value <= dailyCap);
                             }
                             require(checkSig(ownerSig, ownerKey));
                         }
@@ -1282,26 +1339,40 @@ object CovenantCompiler {
                                 }
                             }
                             op(KaspaOpcodes.OP_VERIFY)
-                            // Full withdrawal: outputs[0].value + MAX_FEE >= inputs[0].value (conserves 100% of vault even with external fee inputs)
-                            // Partial withdrawal: outputs.length >= 2 && outputs[1].spk == inputs[0].spk && outputs[0]+outputs[1]+MAX_FEE >= inputs[0]
+                            // V2-CW-01 strict zero-leak conservation:
+                            // 1) External-fee full sweep: outputs[0].value >= inputs[0].value (0 sompi lost from vault)
+                            // 2) Self-funded 1-output terminal sweep fallback (0-KAS wallet):
+                            //    tx.outputs.length == 1 && outputs[0].value + MAX_PROTECTED_FEE >= inputs[0].value
+                            // 3) Partial spend with vault change:
+                            //    tx.outputs.length >= 2 && outputs[1].spk == inputs[0].spk &&
+                            //    outputs[0].value + outputs[1].value >= inputs[0].value (0 sompi deduction allowed!)
                             pushInt(0L)
                             op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
-                            pushInt(MAX_PROTECTED_FEE_SOMPI)
-                            op(KaspaOpcodes.OP_ADD)
                             pushInt(0L)
                             op(KaspaOpcodes.OP_TXINPUTAMOUNT)
                             op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
                             op(KaspaOpcodes.OP_NOTIF)
                             op(KaspaOpcodes.OP_TXOUTPUTCOUNT)
-                            pushInt(2L)
-                            op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
-                            op(KaspaOpcodes.OP_VERIFY)
+                            pushInt(1L)
+                            op(KaspaOpcodes.OP_NUMEQUAL)
+                            op(KaspaOpcodes.OP_IF)
+                            emitRequireSingleOutputConservation(MAX_PROTECTED_FEE_SOMPI)
+                            op(KaspaOpcodes.OP_ELSE)
                             pushInt(1L)
                             op(KaspaOpcodes.OP_TXOUTPUTSPK)
                             pushInt(0L)
                             op(KaspaOpcodes.OP_TXINPUTSPK)
                             op(KaspaOpcodes.OP_EQUALVERIFY)
-                            emitRequireTwoOutputConservation(MAX_PROTECTED_FEE_SOMPI)
+                            pushInt(0L)
+                            op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
+                            pushInt(1L)
+                            op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
+                            op(KaspaOpcodes.OP_ADD)
+                            pushInt(0L)
+                            op(KaspaOpcodes.OP_TXINPUTAMOUNT)
+                            op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
+                            op(KaspaOpcodes.OP_VERIFY)
+                            op(KaspaOpcodes.OP_ENDIF)
                             op(KaspaOpcodes.OP_ENDIF)
                             pushData(ownerPk)
                             op(KaspaOpcodes.OP_CHECKSIG)
@@ -1313,13 +1384,18 @@ object CovenantCompiler {
                     pragma silverscript ^0.2.0;
 
                     contract ColdWhitelist(pubkey ownerKey, byte[][] whitelistedColdSpks) {
+                        // Zero-leak conservation: partial spends deduct 0 sompi from vault (fees paid by external P2PK inputs);
+                        // self-funded terminal fallback is strictly 1-output to a whitelisted cold SPK.
                         entry spend(sig ownerSig) {
                             require(this.activeInputIndex == 0);
                             require(matchesAnyWhitelist(tx.outputs[0].scriptPubKey, whitelistedColdSpks));
-                            if (tx.outputs[0].value + $MAX_PROTECTED_FEE_SOMPI < tx.inputs[0].value) {
-                                require(tx.outputs.length >= 2);
-                                require(tx.outputs[1].scriptPubKey == tx.inputs[0].scriptPubKey);
-                                require(tx.outputs[0].value + tx.outputs[1].value + $MAX_PROTECTED_FEE_SOMPI >= tx.inputs[0].value);
+                            if (tx.outputs[0].value < tx.inputs[0].value) {
+                                if (tx.outputs.length == 1) {
+                                    require(tx.outputs[0].value + $MAX_PROTECTED_FEE_SOMPI >= tx.inputs[0].value);
+                                } else {
+                                    require(tx.outputs[1].scriptPubKey == tx.inputs[0].scriptPubKey);
+                                    require(tx.outputs[0].value + tx.outputs[1].value >= tx.inputs[0].value);
+                                }
                             }
                             require(checkSig(ownerSig, ownerKey));
                         }
@@ -1480,13 +1556,14 @@ object CovenantCompiler {
                             pushInt(0L)
                             op(KaspaOpcodes.OP_GREATERTHAN)
                             op(KaspaOpcodes.OP_IF)
-                            // 3a. Anti-griefing minimum payout + exact two-output value conservation (eliminates 0.02 KAS slack)
+                            // 3a. Anti-griefing minimum payout + keyless anti-skim conservation
+                            //     (pins tx.outputs.length == 2 whenever any fee <= MAX_KEYLESS_FEE_SOMPI is deducted from vault)
                             pushInt(0L)
                             op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
                             pushInt(minLoopPayout)
                             op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
                             op(KaspaOpcodes.OP_VERIFY)
-                            emitRequireTwoOutputConservation(MAX_KEYLESS_FEE_SOMPI)
+                            emitRequireKeylessTwoOutputNoSkim(MAX_KEYLESS_FEE_SOMPI)
                             emitRequireBoundSingletonContinuation(1L)
 
                             // 3b. Authenticate current script (0x08 || D || S) == inputs[0].spk
@@ -1518,10 +1595,10 @@ object CovenantCompiler {
                             op(KaspaOpcodes.OP_EQUALVERIFY)
                             op(KaspaOpcodes.OP_TRUE)
                             op(KaspaOpcodes.OP_ELSE)
-                            // Final drain: drop [S, D], enforce bound terminal close & outputs[0] >= inputs[0] - MAX_KEYLESS_FEE
+                            // Final drain: drop [S, D], enforce bound terminal close & keyless anti-skim conservation
                             op(KaspaOpcodes.OP_2DROP)
                             emitRequireBoundTerminalClose()
-                            emitRequireSingleOutputConservation(MAX_KEYLESS_FEE_SOMPI)
+                            emitRequireKeylessSingleOutputNoSkim(MAX_KEYLESS_FEE_SOMPI)
                             op(KaspaOpcodes.OP_TRUE)
                             op(KaspaOpcodes.OP_ENDIF)
                         },
@@ -1556,7 +1633,10 @@ object CovenantCompiler {
                             require(tx.outputs[0].value <= allowance);
                             if (OpAuthOutputCount(0) > 0) {
                                 require(tx.outputs[0].value >= allowance - $MAX_KEYLESS_FEE_SOMPI);
-                                require(tx.outputs[0].value + tx.outputs[1].value + $MAX_KEYLESS_FEE_SOMPI >= tx.inputs[0].value);
+                                if (tx.outputs[0].value + tx.outputs[1].value < tx.inputs[0].value) {
+                                    require(tx.outputs.length == 2);
+                                    require(tx.outputs[0].value + tx.outputs[1].value + $MAX_KEYLESS_FEE_SOMPI >= tx.inputs[0].value);
+                                }
                                 require(OpAuthOutputCount(0) == 1 && OpAuthOutputIdx(0, 0) == 1);
                                 require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 1);
                                 require(tx.inputs[0].scriptPubKey == p2sh(blake2b(0x08 + num2bin(nextDueTimeMs, 8) + scriptSuffix)));
@@ -1564,7 +1644,10 @@ object CovenantCompiler {
                             } else {
                                 require(OpAuthOutputCount(0) == 0);
                                 require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 0);
-                                require(tx.outputs[0].value + $MAX_KEYLESS_FEE_SOMPI >= tx.inputs[0].value);
+                                if (tx.outputs[0].value < tx.inputs[0].value) {
+                                    require(tx.outputs.length == 1);
+                                    require(tx.outputs[0].value + $MAX_KEYLESS_FEE_SOMPI >= tx.inputs[0].value);
+                                }
                             }
                         }
                         entry cancelReclaim(sig ownerSig) {
@@ -1828,9 +1911,11 @@ object CovenantCompiler {
         val maxSweepable = (covBalance - sweepFee).coerceAtLeast(0L)
 
         // Full sweep if caller doesn't want change OR requested amount leaves less than dust after 1-output fee
+        val isStrictOutflowDsl = covenant.templateId == CovenantTemplateId.DAILY_SPEND_LIMIT && !covenant.isLegacyV1
         val wantsFullSweep = !allowCovenantChangeOutput ||
             requestedSpendSompi >= covBalance - sweepFee - DUST_LIMIT_SOMPI
-        if (wantsFullSweep && maxSweepable <= maxAllowedSpendSompi) {
+        val terminalAllowed = if (isStrictOutflowDsl) covBalance <= maxAllowedSpendSompi else maxSweepable <= maxAllowedSpendSompi
+        if (wantsFullSweep && terminalAllowed) {
             require(maxSweepable >= DUST_LIMIT_SOMPI) {
                 "Balance too small after fee (${sweepFee / SOMPI_PER_KAS.toDouble()} KAS)"
             }
@@ -1857,9 +1942,23 @@ object CovenantCompiler {
             feeRateSompiPerGram = feeRateSompiPerGram,
             payloadSizeBytes = payloadSizeBytes,
         )
-        val actualChange = covBalance - clampedRequested - splitFee
+        // V2-DSL-01: For vault-funded DailySpendLimit spends, 100% of vault outflow (recipient + fee) counts against dailyCap.
+        val effectiveSpend = if (isStrictOutflowDsl && clampedRequested + splitFee > maxAllowedSpendSompi) {
+            (maxAllowedSpendSompi - splitFee).coerceAtLeast(0L)
+        } else {
+            clampedRequested
+        }
+        require(effectiveSpend >= DUST_LIMIT_SOMPI) {
+            "Remaining daily limit too small to cover vault-funded network fee (${splitFee / SOMPI_PER_KAS.toDouble()} KAS)"
+        }
+        val actualChange = covBalance - effectiveSpend - splitFee
         if (actualChange < DUST_LIMIT_SOMPI) {
-            // Remaining change would be dust — convert to 1-output full sweep within cap!
+            // Remaining change would be dust — convert to 1-output full sweep ONLY if within cap!
+            if (isStrictOutflowDsl && covBalance > maxAllowedSpendSompi) {
+                throw IllegalArgumentException(
+                    "Vault balance exceeds remaining daily limit for a full sweep; spend slightly less or wait for the next window.",
+                )
+            }
             val cappedSweepOut = minOf(maxSweepable, maxAllowedSpendSompi)
             if (cappedSweepOut >= DUST_LIMIT_SOMPI) {
                 return SpendAndFeePlan(
@@ -1874,7 +1973,7 @@ object CovenantCompiler {
             )
         }
         return SpendAndFeePlan(
-            spendSompi = clampedRequested,
+            spendSompi = effectiveSpend,
             changeSompi = actualChange,
             feeSompi = splitFee,
             isFullSweep = false,

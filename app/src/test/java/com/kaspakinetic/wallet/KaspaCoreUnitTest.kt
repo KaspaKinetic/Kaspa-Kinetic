@@ -2113,7 +2113,7 @@ class KaspaCoreUnitTest {
             }.isFailure,
         )
 
-        // 3. Daily Spend Limit: within cap PASS (with mutated spent=40M successor), stale-state FAIL, over cap FAIL
+        // 3. Daily Spend Limit: within cap PASS (with mutated spent=outflow=40.01M successor), stale-state FAIL, over cap FAIL
         val dailyParams = com.kaspakinetic.wallet.core.covenants.CovenantParams(
             ownerPubKeyHex = ownerPubHex, ownerAddress = ownerAddr, dailyCapSompi = 50_000_000L,
         )
@@ -2123,7 +2123,7 @@ class KaspaCoreUnitTest {
         )
         val dailyNextBundle = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.compile(
             com.kaspakinetic.wallet.core.covenants.CovenantTemplateId.DAILY_SPEND_LIMIT,
-            dailyParams.copy(spentInWindowSompi = 40_000_000L),
+            dailyParams.copy(spentInWindowSompi = 40_010_000L), // strict total outflow: 200M - 159.99M = 40.01M
             KaspaNetwork.TESTNET_10,
         )
         assertTrue(
@@ -2587,10 +2587,10 @@ class KaspaCoreUnitTest {
             covenantId = covId,
         )
 
-        // 1. Immediate Day-1 spend (ageDaa = 0!) within 5 KAS cap MUST SUCCEED immediately into spent=4 KAS successor!
+        // 1. Immediate Day-1 spend (ageDaa = 0!) within 5 KAS cap MUST SUCCEED immediately into spent=outflow (4.01 KAS) successor!
         val day1NextBundle = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.compile(
             com.kaspakinetic.wallet.core.covenants.CovenantTemplateId.DAILY_SPEND_LIMIT,
-            params.copy(spentInWindowSompi = 4L * SOMPI_PER_KAS),
+            params.copy(spentInWindowSompi = 401_000_000L), // strict total outflow: 10 KAS - 5.99 KAS = 4.01 KAS
             KaspaNetwork.TESTNET_10,
         )
         val day1Spend = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.buildSignAndVerifySpendTxV1(
@@ -2599,7 +2599,7 @@ class KaspaCoreUnitTest {
             entryName = "spendWithinLimit",
             outputs = listOf(
                 KaspaMassAndTx.TxOutput(4L * SOMPI_PER_KAS, 0, ownerSpk, ownerAddr),
-                KaspaMassAndTx.TxOutput(5_999_000_000L, 0, day1NextBundle.p2shScriptPubKey, day1NextBundle.p2shAddress, KaspaMassAndTx.CovenantBinding(0, covId)),
+                KaspaMassAndTx.TxOutput(599_000_000L, 0, day1NextBundle.p2shScriptPubKey, day1NextBundle.p2shAddress, KaspaMassAndTx.CovenantBinding(0, covId)),
             ),
             virtualDaaScore = 1_000_000L, // Zero blocks aged -> Day 1 immediate!
             signerPrivateKeys = listOf(priv.copyOf()),
@@ -2609,7 +2609,7 @@ class KaspaCoreUnitTest {
         // 2. Dynamic reset spend (`spendAfterReset`) MUST FAIL before windowDaa ages and PASS once ageDaa >= windowDaa
         val resetNextBundle = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.compile(
             com.kaspakinetic.wallet.core.covenants.CovenantTemplateId.DAILY_SPEND_LIMIT,
-            params.copy(spentInWindowSompi = 5L * SOMPI_PER_KAS),
+            params.copy(spentInWindowSompi = 5L * SOMPI_PER_KAS), // exact 5 KAS outflow: 10 KAS - 5 KAS = 5 KAS
             KaspaNetwork.TESTNET_10,
         )
         assertTrue(
@@ -2618,8 +2618,8 @@ class KaspaCoreUnitTest {
                 com.kaspakinetic.wallet.core.covenants.CovenantCompiler.buildSignAndVerifySpendTxV1(
                     covenant = cov, covenantUtxo = utxo, entryName = "spendAfterReset",
                     outputs = listOf(
-                        KaspaMassAndTx.TxOutput(5L * SOMPI_PER_KAS, 0, ownerSpk, ownerAddr),
-                        KaspaMassAndTx.TxOutput(4_999_000_000L, 0, resetNextBundle.p2shScriptPubKey, resetNextBundle.p2shAddress, KaspaMassAndTx.CovenantBinding(0, covId)),
+                        KaspaMassAndTx.TxOutput(499_000_000L, 0, ownerSpk, ownerAddr),
+                        KaspaMassAndTx.TxOutput(500_000_000L, 0, resetNextBundle.p2shScriptPubKey, resetNextBundle.p2shAddress, KaspaMassAndTx.CovenantBinding(0, covId)),
                     ),
                     sequence = 600L, virtualDaaScore = 1_000_100L, signerPrivateKeys = listOf(priv.copyOf()),
                 )
@@ -2629,8 +2629,8 @@ class KaspaCoreUnitTest {
             com.kaspakinetic.wallet.core.covenants.CovenantCompiler.buildSignAndVerifySpendTxV1(
                 covenant = cov, covenantUtxo = utxo, entryName = "spendAfterReset",
                 outputs = listOf(
-                    KaspaMassAndTx.TxOutput(5L * SOMPI_PER_KAS, 0, ownerSpk, ownerAddr),
-                    KaspaMassAndTx.TxOutput(4_999_000_000L, 0, resetNextBundle.p2shScriptPubKey, resetNextBundle.p2shAddress, KaspaMassAndTx.CovenantBinding(0, covId)),
+                    KaspaMassAndTx.TxOutput(499_000_000L, 0, ownerSpk, ownerAddr),
+                    KaspaMassAndTx.TxOutput(500_000_000L, 0, resetNextBundle.p2shScriptPubKey, resetNextBundle.p2shAddress, KaspaMassAndTx.CovenantBinding(0, covId)),
                 ),
                 sequence = 600L, virtualDaaScore = 1_000_700L, signerPrivateKeys = listOf(priv.copyOf()),
             ).vmResult!!.success,
@@ -4166,7 +4166,8 @@ class KaspaCoreUnitTest {
 
                     com.kaspakinetic.wallet.core.covenants.CovenantTemplateId.DAILY_SPEND_LIMIT -> {
                         val spendAmt = 2L * SOMPI_PER_KAS
-                        val nextParams = cov.params.copy(spentInWindowSompi = spendAmt)
+                        val vaultFee = 2_000_000L
+                        val nextParams = cov.params.copy(spentInWindowSompi = spendAmt + vaultFee)
                         val nextBundle = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.compile(cov.templateId, nextParams, network)
                         val spendTx = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.buildSignAndVerifySpendTxV1(
                             covenant = cov,
@@ -4175,7 +4176,7 @@ class KaspaCoreUnitTest {
                             outputs = listOf(
                                 KaspaMassAndTx.TxOutput(spendAmt, 0, coldSpk, coldAddr),
                                 KaspaMassAndTx.TxOutput(
-                                    liveUtxo.amountSompi - spendAmt - 2_000_000L,
+                                    liveUtxo.amountSompi - spendAmt - vaultFee,
                                     0,
                                     nextBundle.p2shScriptPubKey,
                                     nextBundle.p2shAddress,
@@ -4337,8 +4338,9 @@ class KaspaCoreUnitTest {
                     rescued.currentRedeemScriptHex, rescued.currentP2shAddress, network,
                 ),
             )
-            // Immediately spend remaining 1.00 KAS and prove KaspaScriptVm passes!
-            val nextSpend = 1L * SOMPI_PER_KAS
+            // Immediately spend remaining 1.00 KAS (strict outflow = 0.98 KAS spend + 0.02 KAS fee = 1.00 KAS) and prove VM passes!
+            val nextSpend = 98_000_000L
+            val vaultFee = 2_000_000L
             val state2Bundle = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.compile(
                 rescued.templateId, rescued.params.copy(spentInWindowSompi = 3L * SOMPI_PER_KAS), network,
             )
@@ -4349,7 +4351,7 @@ class KaspaCoreUnitTest {
                 outputs = listOf(
                     KaspaMassAndTx.TxOutput(nextSpend, 0, destSpk, destAddr),
                     KaspaMassAndTx.TxOutput(
-                        liveDslState1Utxo.amountSompi - nextSpend - 2_000_000L,
+                        liveDslState1Utxo.amountSompi - nextSpend - vaultFee,
                         0,
                         state2Bundle.p2shScriptPubKey,
                         state2Bundle.p2shAddress,
@@ -5266,7 +5268,8 @@ class KaspaCoreUnitTest {
             allowCovenantChangeOutput = true,
             payloadSizeBytes = 640,
         )
-        assertEquals("Exact 1.00 KAS spend must not be trimmed", cap, plan.spendSompi)
+        assertEquals("V2-DSL-01 strict outflow (spend + vault fee) must equal exact 1.00 KAS cap", cap, utxo0.amountSompi - plan.changeSompi)
+        assertEquals("Vault-funded exact-cap spend equals cap - fee", cap - plan.feeSompi, plan.spendSompi)
         assertFalse(plan.isFullSweep)
         assertTrue(plan.changeSompi > 3L * SOMPI_PER_KAS)
 

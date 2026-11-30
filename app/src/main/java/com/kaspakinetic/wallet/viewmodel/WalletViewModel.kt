@@ -222,7 +222,7 @@ internal fun buildSignAndConvergeCovenantSpendFee(
     buildAndSign: (List<KaspaMassAndTx.TxOutput>) -> com.kaspakinetic.wallet.core.covenants.PreparedCovenantTx,
 ): Pair<com.kaspakinetic.wallet.core.covenants.PreparedCovenantTx, List<KaspaMassAndTx.TxOutput>> {
     var workingOutputs = initialOutputs.toMutableList()
-    var adjustIndex = feeBearingOutputIndex.coerceIn(0, (workingOutputs.size - 1).coerceAtLeast(0))
+    var adjustIndex = if (feeBearingOutputIndex < 0) -1 else feeBearingOutputIndex.coerceIn(0, (workingOutputs.size - 1).coerceAtLeast(0))
     var latestPrepared: com.kaspakinetic.wallet.core.covenants.PreparedCovenantTx? = null
     repeat(4) {
         val prepared = buildAndSign(workingOutputs)
@@ -4167,12 +4167,26 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
         note: String,
         params: CovenantParams,
         depositSompi: Long,
+        authToken: String? = null,
     ): Result<TrackedCovenant> = withContext(Dispatchers.IO) {
         covenantActionMutex.withLock {
             com.kaspakinetic.wallet.core.explore.runCatchingNonCancellation {
+                val capturedEpoch = activeWalletEpoch.get()
                 val state = _uiState.value
                 val wallet = state.activeWallet ?: error("No active wallet")
                 require(!wallet.isWatchOnly) { "Watch-Only wallets cannot deploy covenants" }
+                val authConfigured = state.hasPin || state.prefs.biometricsEnabled
+                if (authConfigured) {
+                    val authorized = scopedAuthGrants.consume(
+                        walletId = wallet.id,
+                        scopeKey = "deploy_covenant:${templateId.id}",
+                        sessionEpoch = capturedEpoch,
+                        token = authToken,
+                    )
+                    if (!authorized) {
+                        throw SecurityException("Authorization missing, expired, or invalid to deploy covenant.")
+                    }
+                }
                 val activeNet = state.activeNetwork
 
                 val addrIndexMap = (state.receiveAddresses + state.changeAddresses).associateBy { it.address }
@@ -4273,6 +4287,9 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 try {
+                    if (!isCurrentScope(capturedEpoch, wallet.id, activeNet)) {
+                        throw SecurityException("Active wallet or network changed before covenant broadcast.")
+                    }
                     val finalTxId = submitCovenantTransactionIdempotent(
                         config = state.prefs.nodeConfig,
                         submitJson = preparedTx.submitJson,
@@ -4362,7 +4379,9 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
         spendAmountSompi: Long? = null,
         topUpExtraSompi: Long = 0L,
         useSubKeyIndex: Int? = null,
+        authToken: String? = null,
     ): Result<String> {
+        val capturedEpoch = activeWalletEpoch.get()
         val actionKey = covenant.canonicalKey
         // Synchronous double-tap lock BEFORE dispatching to IO so rapid duplicate taps can never double-broadcast!
         if (!inFlightCovenantActions.add(actionKey)) {
@@ -4378,6 +4397,27 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                 val activeNet = state.activeNetwork
                 require(covenant.network == activeNet) {
                     "Switch wallet network to ${covenant.network.id} to execute this covenant"
+                }
+
+                // Consume short-lived scoped auth grant UP FRONT (before pre-spend network I/O) for all
+                // owner-signed covenant actions so slow cellular RPC cannot spuriously expire the 20s TTL.
+                // Keyless CovenantKeylessExecutor actions (heirClaim / withdraw) bypass auth cleanly.
+                val isKeylessRequest = (entryName == "withdraw" &&
+                    covenant.templateId == CovenantTemplateId.RECURRING_ALLOWANCE &&
+                    CovenantCompiler.isKeylessTimeBasedSubscription(covenant.params)) ||
+                    (entryName == "heirClaim" &&
+                        covenant.templateId == CovenantTemplateId.DEAD_MANS_SWITCH &&
+                        (!covenant.isLegacyV1 || CovenantCompiler.isKeylessDeadMansSwitch(covenant.params)))
+                if (!isKeylessRequest && (state.hasPin || state.prefs.biometricsEnabled)) {
+                    val authorized = scopedAuthGrants.consume(
+                        walletId = wallet.id,
+                        scopeKey = "covenant_action:${covenant.canonicalKey}:$entryName",
+                        sessionEpoch = capturedEpoch,
+                        token = authToken,
+                    )
+                    if (!authorized) {
+                        throw SecurityException("Authorization missing, expired, or invalid to sign covenant action.")
+                    }
                 }
 
                 // 1. STRICT PRE-SPEND LIVE UTXO GUARD:
@@ -4643,6 +4683,7 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                 var sequence = 0L
                 val outputs = ArrayList<KaspaMassAndTx.TxOutput>()
                 var extraUtxos: List<UtxoItem> = emptyList()
+                var hasWalletChangeOutput = false
 
                 // Owner state-transition transactions carry an updated seed-encrypted KKCV1 payload
                 // so future cold restores recover the latest active state directly from BlockDAG!
@@ -4701,6 +4742,7 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                         val chAddr = state.currentChangeAddress
                         val chSpk = KaspaAddress.decode(chAddr)?.toScriptPublicKey() ?: destSpk
                         outputs.add(KaspaMassAndTx.TxOutput(walletChange, 0, chSpk, chAddr))
+                        hasWalletChangeOutput = true
                     }
                 } else {
                     val carriesStateTransitionPayload = effectiveEntryName in setOf(
@@ -4832,6 +4874,7 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                                     val chAddr = state.currentChangeAddress
                                     val chSpk = KaspaAddress.decode(chAddr)?.toScriptPublicKey() ?: destSpk
                                     outputs.add(KaspaMassAndTx.TxOutput(walletChange, 0, chSpk, chAddr))
+                                    hasWalletChangeOutput = true
                                 }
                             }
                         }
@@ -4846,42 +4889,111 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                         "spendWithinLimit", "spendAfterReset" -> {
                             val isReset = effectiveEntryName == "spendAfterReset"
                             if (isReset) sequence = liveCov.params.windowDaa
-                            val allowedRemaining = if (isReset) {
-                                liveCov.params.dailyCapSompi
-                            } else {
-                                (liveCov.params.dailyCapSompi - liveCov.params.spentInWindowSompi).coerceAtLeast(0L)
-                            }
+                            val baseSpent = if (isReset) 0L else liveCov.params.spentInWindowSompi
+                            val allowedRemaining = (liveCov.params.dailyCapSompi - baseSpent).coerceAtLeast(0L)
                             require(allowedRemaining >= DUST_LIMIT_SOMPI) {
                                 "Spend amount exceeds remaining window limit"
                             }
                             val requested = spendAmountSompi ?: minOf(allowedRemaining, covBalance)
                             require(requested >= DUST_LIMIT_SOMPI) { "Spend amount below dust limit" }
                             require(requested <= allowedRemaining) { "Spend amount exceeds remaining window limit" }
-                            val plan = CovenantCompiler.computeSpendAndFeePlan(
-                                covenant = liveCov,
-                                covenantUtxo = covUtxo,
-                                entryName = effectiveEntryName,
-                                requestedSpendSompi = requested,
-                                maxAllowedSpendSompi = allowedRemaining,
-                                allowCovenantChangeOutput = true,
-                                payloadSizeBytes = stateTransitionPayloadBudgetBytes,
-                            )
-                            outputs.add(KaspaMassAndTx.TxOutput(plan.spendSompi, 0, destSpk, destAddr))
-                            if (!plan.isFullSweep && plan.changeSompi >= DUST_LIMIT_SOMPI) {
-                                nextParams = liveCov.params.copy(
-                                    spentInWindowSompi = if (isReset) plan.spendSompi else (liveCov.params.spentInWindowSompi + plan.spendSompi),
-                                    windowStartDaa = if (isReset || liveCov.params.windowStartDaa == 0L) virtualDaa else liveCov.params.windowStartDaa,
+
+                            // V2-DSL-01: Prefer ordinary wallet P2PK fee inputs at inputs[1..N] so network fees do NOT
+                            // eat into the user's dailyCap (outflow = inputs[0] - outputs[1] == requested).
+                            // Falls back cleanly to vault-funded fees (counted 1-for-1 against dailyCap) if hot wallet has 0 KAS.
+                            val spendableFunding = com.kaspakinetic.wallet.core.explore.runCatchingNonCancellation {
+                                fetchFreshWalletFundingUtxos(state)
+                            }.getOrDefault(emptyList())
+                            val covChangeIfExternal = covBalance - requested
+                            val isExternalPartial = covChangeIfExternal >= DUST_LIMIT_SOMPI
+                            val isExternalTerminalAllowed = !isExternalPartial && covBalance <= allowedRemaining
+
+                            var usedExternalFee = false
+                            if (spendableFunding.isNotEmpty() && (isExternalPartial || isExternalTerminalAllowed)) {
+                                val pickedFunding = ArrayList<UtxoItem>()
+                                var fundingAcc = 0L
+                                var fundingFee = 0L
+                                for (u in spendableFunding) {
+                                    pickedFunding.add(u)
+                                    fundingAcc += u.amountSompi
+                                    val plannedOuts = if (isExternalPartial) {
+                                        listOf(requested, covChangeIfExternal, (fundingAcc - 350_000L).coerceAtLeast(DUST_LIMIT_SOMPI))
+                                    } else {
+                                        listOf(covBalance, (fundingAcc - 350_000L).coerceAtLeast(DUST_LIMIT_SOMPI))
+                                    }
+                                    fundingFee = CovenantCompiler.estimateSpendFeeSompi(
+                                        covenant = liveCov,
+                                        covenantUtxo = covUtxo,
+                                        entryName = effectiveEntryName,
+                                        outputAmountsSompi = plannedOuts,
+                                        hasCovenantOutput = isExternalPartial,
+                                        extraFundingUtxos = pickedFunding,
+                                        payloadSizeBytes = if (isExternalPartial) stateTransitionPayloadBudgetBytes else 0,
+                                    )
+                                    if (fundingAcc >= fundingFee) break
+                                }
+                                if (pickedFunding.isNotEmpty() && fundingAcc >= fundingFee) {
+                                    usedExternalFee = true
+                                    extraUtxos = pickedFunding
+                                    if (isExternalPartial) {
+                                        val outflow = requested // covBalance - covChangeIfExternal == requested
+                                        nextParams = liveCov.params.copy(
+                                            spentInWindowSompi = baseSpent + outflow,
+                                            windowStartDaa = if (isReset || liveCov.params.windowStartDaa == 0L) virtualDaa else liveCov.params.windowStartDaa,
+                                        )
+                                        nextBundle = CovenantCompiler.compile(liveCov.templateId, nextParams, activeNet)
+                                        outputs.add(KaspaMassAndTx.TxOutput(requested, 0, destSpk, destAddr))
+                                        outputs.add(
+                                            KaspaMassAndTx.TxOutput(
+                                                valueSompi = covChangeIfExternal,
+                                                scriptPublicKeyVersion = 0,
+                                                scriptPublicKey = nextBundle.p2shScriptPubKey,
+                                                address = nextBundle.p2shAddress,
+                                                covenant = liveCov.covenantIdHex?.let { KaspaMassAndTx.CovenantBinding(0, it) },
+                                            ),
+                                        )
+                                    } else {
+                                        outputs.add(KaspaMassAndTx.TxOutput(covBalance, 0, destSpk, destAddr))
+                                    }
+                                    val walletChange = fundingAcc - fundingFee
+                                    if (walletChange >= DUST_LIMIT_SOMPI) {
+                                        val chAddr = state.currentChangeAddress
+                                        val chSpk = KaspaAddress.decode(chAddr)?.toScriptPublicKey() ?: destSpk
+                                        outputs.add(KaspaMassAndTx.TxOutput(walletChange, 0, chSpk, chAddr))
+                                        hasWalletChangeOutput = true
+                                    }
+                                }
+                            }
+
+                            if (!usedExternalFee) {
+                                val plan = CovenantCompiler.computeSpendAndFeePlan(
+                                    covenant = liveCov,
+                                    covenantUtxo = covUtxo,
+                                    entryName = effectiveEntryName,
+                                    requestedSpendSompi = requested,
+                                    maxAllowedSpendSompi = allowedRemaining,
+                                    allowCovenantChangeOutput = true,
+                                    payloadSizeBytes = stateTransitionPayloadBudgetBytes,
                                 )
-                                nextBundle = CovenantCompiler.compile(liveCov.templateId, nextParams, activeNet)
-                                outputs.add(
-                                    KaspaMassAndTx.TxOutput(
-                                        valueSompi = plan.changeSompi,
-                                        scriptPublicKeyVersion = 0,
-                                        scriptPublicKey = nextBundle.p2shScriptPubKey,
-                                        address = nextBundle.p2shAddress,
-                                        covenant = liveCov.covenantIdHex?.let { KaspaMassAndTx.CovenantBinding(0, it) },
-                                    ),
-                                )
+                                outputs.add(KaspaMassAndTx.TxOutput(plan.spendSompi, 0, destSpk, destAddr))
+                                if (!plan.isFullSweep && plan.changeSompi >= DUST_LIMIT_SOMPI) {
+                                    // V2-DSL-01: 100% of vault outflow (covBalance - changeSompi == spend + fee) counts against dailyCap!
+                                    val outflow = covBalance - plan.changeSompi
+                                    nextParams = liveCov.params.copy(
+                                        spentInWindowSompi = baseSpent + outflow,
+                                        windowStartDaa = if (isReset || liveCov.params.windowStartDaa == 0L) virtualDaa else liveCov.params.windowStartDaa,
+                                    )
+                                    nextBundle = CovenantCompiler.compile(liveCov.templateId, nextParams, activeNet)
+                                    outputs.add(
+                                        KaspaMassAndTx.TxOutput(
+                                            valueSompi = plan.changeSompi,
+                                            scriptPublicKeyVersion = 0,
+                                            scriptPublicKey = nextBundle.p2shScriptPubKey,
+                                            address = nextBundle.p2shAddress,
+                                            covenant = liveCov.covenantIdHex?.let { KaspaMassAndTx.CovenantBinding(0, it) },
+                                        ),
+                                    )
+                                }
                             }
                         }
                         "ownerReclaim" -> {
@@ -4912,26 +5024,109 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                                         "Funds in this vault can only be sent to one of your pre-approved cold addresses.",
                                 )
                             }
-                            // Exact 1-output full sweep OR 2-output partial spend (legacy v1 ColdWhitelist is strictly 1-output full sweep!)
-                            val plan = CovenantCompiler.computeSpendAndFeePlan(
-                                covenant = liveCov,
-                                covenantUtxo = covUtxo,
-                                entryName = "spend",
-                                requestedSpendSompi = if (liveCov.isLegacyV1) covBalance else (spendAmountSompi ?: covBalance),
-                                maxAllowedSpendSompi = Long.MAX_VALUE,
-                                allowCovenantChangeOutput = !liveCov.isLegacyV1,
-                                payloadSizeBytes = 0,
-                            )
-                            outputs.add(KaspaMassAndTx.TxOutput(plan.spendSompi, 0, destSpk, destAddr))
-                            if (!plan.isFullSweep && plan.changeSompi >= DUST_LIMIT_SOMPI) {
+                            val requested = if (liveCov.isLegacyV1) covBalance else (spendAmountSompi ?: covBalance)
+                            require(requested >= DUST_LIMIT_SOMPI) { "Spend amount below dust limit" }
+                            val covChange = covBalance - requested
+                            val wantsPartialSpend = !liveCov.isLegacyV1 && covChange >= DUST_LIMIT_SOMPI
+                            val spendableFunding = if (!liveCov.isLegacyV1) {
+                                com.kaspakinetic.wallet.core.explore.runCatchingNonCancellation {
+                                    fetchFreshWalletFundingUtxos(state)
+                                }.getOrDefault(emptyList())
+                            } else {
+                                emptyList()
+                            }
+
+                            if (wantsPartialSpend) {
+                                // V2-CW-01 zero-leak partial spend: outputs[0] + outputs[1] == inputs[0] (0 sompi deducted from vault).
+                                // Network fee MUST be funded by ordinary wallet P2PK UTXO(s) at inputs[1..N].
+                                val pickedFunding = ArrayList<UtxoItem>()
+                                var fundingAcc = 0L
+                                var fundingFee = 0L
+                                for (u in spendableFunding) {
+                                    pickedFunding.add(u)
+                                    fundingAcc += u.amountSompi
+                                    fundingFee = CovenantCompiler.estimateSpendFeeSompi(
+                                        covenant = liveCov,
+                                        covenantUtxo = covUtxo,
+                                        entryName = "spend",
+                                        outputAmountsSompi = listOf(requested, covChange, (fundingAcc - 350_000L).coerceAtLeast(DUST_LIMIT_SOMPI)),
+                                        hasCovenantOutput = false,
+                                        extraFundingUtxos = pickedFunding,
+                                        payloadSizeBytes = 0,
+                                    )
+                                    if (fundingAcc >= fundingFee) break
+                                }
+                                if (pickedFunding.isEmpty() || fundingAcc < fundingFee) {
+                                    error(
+                                        "Partial Cold Whitelist withdrawals require a small amount of KAS in your main wallet " +
+                                            "to cover network fees (zero-leak vault protection). Please fund your wallet with a small " +
+                                            "amount of KAS or use Full Sweep to send the entire vault balance to cold storage.",
+                                    )
+                                }
+                                extraUtxos = pickedFunding
+                                outputs.add(KaspaMassAndTx.TxOutput(requested, 0, destSpk, destAddr))
                                 outputs.add(
                                     KaspaMassAndTx.TxOutput(
-                                        valueSompi = plan.changeSompi,
+                                        valueSompi = covChange,
                                         scriptPublicKeyVersion = 0,
                                         scriptPublicKey = KaspaCrypto.hexToBytes(covSpkHex),
                                         address = liveCov.currentP2shAddress,
                                     ),
                                 )
+                                val walletChange = fundingAcc - fundingFee
+                                if (walletChange >= DUST_LIMIT_SOMPI) {
+                                    val chAddr = state.currentChangeAddress
+                                    val chSpk = KaspaAddress.decode(chAddr)?.toScriptPublicKey() ?: destSpk
+                                    outputs.add(KaspaMassAndTx.TxOutput(walletChange, 0, chSpk, chAddr))
+                                    hasWalletChangeOutput = true
+                                }
+                            } else {
+                                // Full sweep: prefer external wallet fee funding (0 sompi lost from vault),
+                                // falling back cleanly to 1-output self-funded terminal sweep (tx.outputs.length == 1).
+                                var usedExternalFullSweep = false
+                                if (spendableFunding.isNotEmpty()) {
+                                    val pickedFunding = ArrayList<UtxoItem>()
+                                    var fundingAcc = 0L
+                                    var fundingFee = 0L
+                                    for (u in spendableFunding) {
+                                        pickedFunding.add(u)
+                                        fundingAcc += u.amountSompi
+                                        fundingFee = CovenantCompiler.estimateSpendFeeSompi(
+                                            covenant = liveCov,
+                                            covenantUtxo = covUtxo,
+                                            entryName = "spend",
+                                            outputAmountsSompi = listOf(covBalance, (fundingAcc - 350_000L).coerceAtLeast(DUST_LIMIT_SOMPI)),
+                                            hasCovenantOutput = false,
+                                            extraFundingUtxos = pickedFunding,
+                                            payloadSizeBytes = 0,
+                                        )
+                                        if (fundingAcc >= fundingFee) break
+                                    }
+                                    if (pickedFunding.isNotEmpty() && fundingAcc >= fundingFee) {
+                                        usedExternalFullSweep = true
+                                        extraUtxos = pickedFunding
+                                        outputs.add(KaspaMassAndTx.TxOutput(covBalance, 0, destSpk, destAddr))
+                                        val walletChange = fundingAcc - fundingFee
+                                        if (walletChange >= DUST_LIMIT_SOMPI) {
+                                            val chAddr = state.currentChangeAddress
+                                            val chSpk = KaspaAddress.decode(chAddr)?.toScriptPublicKey() ?: destSpk
+                                            outputs.add(KaspaMassAndTx.TxOutput(walletChange, 0, chSpk, chAddr))
+                                            hasWalletChangeOutput = true
+                                        }
+                                    }
+                                }
+                                if (!usedExternalFullSweep) {
+                                    val plan = CovenantCompiler.computeSpendAndFeePlan(
+                                        covenant = liveCov,
+                                        covenantUtxo = covUtxo,
+                                        entryName = "spend",
+                                        requestedSpendSompi = covBalance,
+                                        maxAllowedSpendSompi = Long.MAX_VALUE,
+                                        allowCovenantChangeOutput = false,
+                                        payloadSizeBytes = 0,
+                                    )
+                                    outputs.add(KaspaMassAndTx.TxOutput(plan.spendSompi, 0, destSpk, destAddr))
+                                }
                             }
                         }
                         "unlock" -> {
@@ -4981,6 +5176,11 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                             outputs.add(KaspaMassAndTx.TxOutput(outAmt, 0, destSpk, destAddr))
                         }
                     }
+                }
+
+                // Recheck active wallet/network scope immediately before signing owner-signed covenant action.
+                if (!isCurrentScope(capturedEpoch, wallet.id, activeNet)) {
+                    throw SecurityException("Active wallet or network changed before signing covenant action.")
                 }
 
                 val addrIndexMap = (state.receiveAddresses + state.changeAddresses).associateBy { it.address }
@@ -5064,8 +5264,18 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                         } else {
                             nextParams
                         }
-                        val transitionPayload = if (attachStateTransitionKkcv1) {
-                            KineticBackupEngine.encodeKkcv1Payload(
+                        fun encodeTransitionPayload(targetParams: CovenantParams): ByteArray {
+                            if (!attachStateTransitionKkcv1) return ByteArray(0)
+                            val pMeta = if (ownerMeta != null) {
+                                targetParams.copy(
+                                    ownerDerivationPath = ownerMeta.first,
+                                    ownerDerivationChain = ownerMeta.second,
+                                    ownerDerivationIndex = ownerMeta.third,
+                                )
+                            } else {
+                                targetParams
+                            }
+                            return KineticBackupEngine.encodeKkcv1Payload(
                                 recipe = KineticBackupEngine.Kkcv1Recipe(
                                     v = if (liveCov.isLegacyV1) {
                                         com.kaspakinetic.wallet.core.covenants.COVENANT_TEMPLATE_VERSION_V1
@@ -5076,33 +5286,68 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                                     n = activeNet.id,
                                     l = liveCov.label,
                                     c = liveCov.covenantIdHex,
-                                    p = paramsForKkcv1,
+                                    p = pMeta,
                                 ),
                                 seedBackupKey32 = bKey,
                             )
-                        } else {
-                            ByteArray(0)
                         }
 
+                        val isVaultFundedDslContinuation = liveCov.templateId == CovenantTemplateId.DAILY_SPEND_LIMIT &&
+                            !liveCov.isLegacyV1 &&
+                            extraUtxos.isEmpty() &&
+                            effectiveEntryName in setOf("spendWithinLimit", "spendAfterReset") &&
+                            outputs.size >= 2
+
                         // Fee-bearing output:
-                        // - Wallet-funded top-up / check-in: wallet change output (last output when > 1)
-                        // - Partial spend / withdraw (2 outputs: [recipient, covenantChange]): covenantChange (index 1)
+                        // - Externally funded with wallet change: wallet change output (`outputs.lastIndex`)
+                        // - Externally funded WITHOUT wallet change (fundingAcc covers fee exactly): `-1` (never shrink covenant output!)
+                        // - Vault-funded partial spend / withdraw (2 outputs: [recipient, covenantChange]): covenantChange (index 1)
                         // - Single-output spends (initiateUnvault, completeUnvault, alarmClawback, unlock, reclaim): index 0
-                        val feeBearingIdx = if (outputs.size >= 2) outputs.lastIndex else 0
-                        val allowDropDustWalletChange = extraUtxos.isNotEmpty() && outputs.size >= 2
+                        val feeBearingIdx = when {
+                            extraUtxos.isNotEmpty() && hasWalletChangeOutput -> outputs.lastIndex
+                            extraUtxos.isNotEmpty() -> -1
+                            outputs.size >= 2 -> outputs.lastIndex
+                            else -> 0
+                        }
+                        val allowDropDustWalletChange = extraUtxos.isNotEmpty() && hasWalletChangeOutput && outputs.size >= 2
 
                         try {
+                            var effectiveNextParams = nextParams
+                            var effectiveNextBundle = nextBundle
                             val (tx, convergedOuts) = buildSignAndConvergeCovenantSpendFee(
                                 initialOutputs = outputs,
                                 feeBearingOutputIndex = feeBearingIdx,
                                 allowDropDustChangeOutput = allowDropDustWalletChange,
                                 effectiveFeeRateSompiPerGram = effectiveFeeRate,
                             ) { candidateOutputs ->
+                                var signedOutputs = candidateOutputs
+                                if (isVaultFundedDslContinuation && candidateOutputs.size >= 2) {
+                                    // V2-DSL-01: keep outputs[1] P2SH SPK & KKCV1 spentInWindow synced with actual vault outflow!
+                                    val isReset = effectiveEntryName == "spendAfterReset"
+                                    val baseSpent = if (isReset) 0L else liveCov.params.spentInWindowSompi
+                                    val actualOutflow = covBalance - candidateOutputs[1].valueSompi
+                                    require(actualOutflow > 0L && baseSpent + actualOutflow <= liveCov.params.dailyCapSompi) {
+                                        "Spend + vault-funded network fee exceeds remaining daily limit. " +
+                                            "Spend slightly less or fund your main wallet with a small amount of KAS for fees."
+                                    }
+                                    val dynamicSpent = baseSpent + actualOutflow
+                                    if (dynamicSpent != effectiveNextParams.spentInWindowSompi || effectiveNextBundle == null) {
+                                        effectiveNextParams = effectiveNextParams.copy(spentInWindowSompi = dynamicSpent)
+                                        effectiveNextBundle = CovenantCompiler.compile(liveCov.templateId, effectiveNextParams, activeNet)
+                                    }
+                                    val compiledNext = effectiveNextBundle!!
+                                    val mutableSigned = candidateOutputs.toMutableList()
+                                    mutableSigned[1] = candidateOutputs[1].copy(
+                                        scriptPublicKey = compiledNext.p2shScriptPubKey,
+                                        address = compiledNext.p2shAddress,
+                                    )
+                                    signedOutputs = mutableSigned
+                                }
                                 CovenantCompiler.buildSignAndVerifySpendTxV1(
                                     covenant = liveCov,
                                     covenantUtxo = covUtxo,
                                     entryName = effectiveEntryName,
-                                    outputs = candidateOutputs,
+                                    outputs = signedOutputs,
                                     lockTime = lockTime,
                                     sequence = sequence,
                                     virtualDaaScore = virtualDaa,
@@ -5126,10 +5371,22 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                                             }
                                         }
                                     },
-                                    payload = transitionPayload,
+                                    payload = encodeTransitionPayload(effectiveNextParams),
                                 )
                             }
-                            Quad(tx, convergedOuts, bKey, ownerMeta)
+                            nextParams = effectiveNextParams
+                            nextBundle = effectiveNextBundle
+                            val finalSignedOutputs = if (isVaultFundedDslContinuation && effectiveNextBundle != null && convergedOuts.size >= 2) {
+                                val updated = convergedOuts.toMutableList()
+                                updated[1] = updated[1].copy(
+                                    scriptPublicKey = effectiveNextBundle!!.p2shScriptPubKey,
+                                    address = effectiveNextBundle!!.p2shAddress,
+                                )
+                                updated.toList()
+                            } else {
+                                convergedOuts
+                            }
+                            Quad(tx, finalSignedOutputs, bKey, ownerMeta)
                         } finally {
                             resolvedKey.privateKey32.fill(0)
                         }
@@ -5164,22 +5421,23 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                         throw e
                     }
                     val now = System.currentTimeMillis()
+                    val resolvedNextBundle = nextBundle
                     val nextOutIdx = finalOutputs.indexOfFirst { out ->
                         out.covenant != null ||
                             out.address == liveCov.currentP2shAddress ||
-                            (nextBundle != null && out.address == nextBundle.p2shAddress)
+                            (resolvedNextBundle != null && out.address == resolvedNextBundle.p2shAddress)
                     }
                     val continuesCovenant = nextOutIdx >= 0
                     val updatedCov = if (continuesCovenant) {
                         val nextOut = finalOutputs[nextOutIdx]
-                        val nextRedeemHex = nextBundle?.let { KaspaCrypto.bytesToHex(it.redeemScript) }
+                        val nextRedeemHex = resolvedNextBundle?.let { KaspaCrypto.bytesToHex(it.redeemScript) }
                             ?: liveCov.currentRedeemScriptHex
                         liveCov.copy(
                             currentP2shAddress = nextOut.address,
                             currentRedeemScriptHex = nextRedeemHex,
-                            redeemScriptHashHex = nextBundle?.redeemScriptHashHex ?: liveCov.redeemScriptHashHex,
-                            abiArtifact = nextBundle?.abiArtifact ?: liveCov.abiArtifact,
-                            silSource = nextBundle?.silSource ?: liveCov.silSource,
+                            redeemScriptHashHex = resolvedNextBundle?.redeemScriptHashHex ?: liveCov.redeemScriptHashHex,
+                            abiArtifact = resolvedNextBundle?.abiArtifact ?: liveCov.abiArtifact,
+                            silSource = resolvedNextBundle?.silSource ?: liveCov.silSource,
                             params = nextParams,
                             knownRedeemScriptsHex = (liveCov.knownRedeemScriptsHex + nextRedeemHex).distinct(),
                             lastUpdatedAtMs = now,
@@ -5247,12 +5505,25 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
      * Sweeps any stray plain/unbound UTXO that was accidentally sent externally straight to a
      * stateful covenant's P2SH address back to the owner's wallet cleanly.
      */
-    suspend fun rescueStrayUnboundUtxo(covenant: TrackedCovenant): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun rescueStrayUnboundUtxo(covenant: TrackedCovenant, authToken: String? = null): Result<String> = withContext(Dispatchers.IO) {
         covenantActionMutex.withLock {
             com.kaspakinetic.wallet.core.explore.runCatchingNonCancellation {
+                val capturedEpoch = activeWalletEpoch.get()
                 val state = _uiState.value
                 val wallet = state.activeWallet ?: error("No active wallet")
                 require(!wallet.isWatchOnly) { "Watch-Only wallets cannot sign rescue transactions" }
+                val authConfigured = state.hasPin || state.prefs.biometricsEnabled
+                if (authConfigured) {
+                    val authorized = scopedAuthGrants.consume(
+                        walletId = wallet.id,
+                        scopeKey = "rescue_stray:${covenant.canonicalKey}",
+                        sessionEpoch = capturedEpoch,
+                        token = authToken,
+                    )
+                    if (!authorized) {
+                        throw SecurityException("Authorization missing, expired, or invalid to rescue stray UTXO.")
+                    }
+                }
                 val addrUtxos = com.kaspakinetic.wallet.core.explore.runCatchingNonCancellation {
                     network.getUtxosGrpcOnly(state.prefs.nodeConfig, listOf(covenant.currentP2shAddress))
                 }.getOrElse {
