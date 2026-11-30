@@ -29,6 +29,14 @@ object KineticBackupEngine {
     const val KKCV1_MAGIC: String = "KKCV1"
     const val KKCV1_SCHEMA_VERSION: Byte = 0x01
     const val PBKDF2_ITERATIONS: Int = 100_000
+    const val MAX_KINETIC_FILE_BYTES: Int = 2 * 1024 * 1024
+    const val MAX_KPASS_BYTES: Int = 64 * 1024
+    const val MAX_KPASS_QR_CHARS: Int = 4_096
+    const val MAX_COVENANTS_PER_BACKUP: Int = 256
+    const val MAX_PBKDF2_ITERATIONS: Int = 1_000_000
+    private val FORBIDDEN_PRIVATE_MATERIAL_REGEX = Regex(
+        """(?i)("?(?:privateKey|private_key|mnemonic|seedPhrase|seed_phrase|seedHex|xprv|kprv|tprv)"?\s*:|\b(?:xprv|kprv|tprv|yprv|zprv|ktrv)[1-9A-HJ-NP-Za-km-z]{40,})""",
+    )
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -170,11 +178,20 @@ object KineticBackupEngine {
     }
 
     fun inspectKineticHeader(rawBytes: ByteArray): KineticEnvelope {
+        require(rawBytes.isNotEmpty() && rawBytes.size <= MAX_KINETIC_FILE_BYTES) {
+            "Backup file size is invalid or exceeds ${MAX_KINETIC_FILE_BYTES / (1024 * 1024)} MB safety limit"
+        }
         val text = rawBytes.toString(Charsets.UTF_8).trim()
         val env = json.decodeFromString<KineticEnvelope>(text)
         require(env.magic == KINETIC_MAGIC) { "Not a valid .kinetic backup file (bad magic)" }
         require(env.formatVersion == KINETIC_FORMAT_VERSION) {
             "Unsupported .kinetic format version ${env.formatVersion}"
+        }
+        require(env.cipher == "AES-256-GCM") { "Unsupported .kinetic cipher '${env.cipher}'" }
+        require(env.ivHex.trim().length == 24) { "Invalid .kinetic AES-GCM IV length" }
+        require(env.saltHex.trim().length <= 64) { "Invalid .kinetic KDF salt length" }
+        require(env.covenantCount in 0..MAX_COVENANTS_PER_BACKUP) {
+            "Backup covenant count (${env.covenantCount}) exceeds safety limit ($MAX_COVENANTS_PER_BACKUP)"
         }
         return env
     }
@@ -186,7 +203,9 @@ object KineticBackupEngine {
     ): KineticVaultPayload {
         val env = inspectKineticHeader(rawBytes)
         val iv12 = KaspaCrypto.hexToBytes(env.ivHex)
+        require(iv12.size == 12) { "Invalid .kinetic AES-GCM IV" }
         val ciphertext = KaspaCrypto.hexToBytes(env.ciphertextHex)
+        require(ciphertext.size >= 16) { "Truncated .kinetic ciphertext" }
         val aad = "${env.magic}:${env.formatVersion}:${env.walletFingerprint}".toByteArray(Charsets.UTF_8)
 
         val key32 = when (env.kdf) {
@@ -194,8 +213,11 @@ object KineticBackupEngine {
                 val pass = passphrase?.takeIf { it.isNotEmpty() }
                     ?: throw IllegalArgumentException("Backup passphrase is required to decrypt this .kinetic file")
                 val salt = KaspaCrypto.hexToBytes(env.saltHex)
-                val iters = env.kdfIterations.coerceAtLeast(1_000)
-                KaspaCrypto.pbkdf2HmacSha256(pass.toCharArray(), salt, iters, 256)
+                require(salt.size in 8..32) { "Invalid .kinetic PBKDF2 salt length" }
+                require(env.kdfIterations in 1_000..MAX_PBKDF2_ITERATIONS) {
+                    "Unsupported .kinetic PBKDF2 iteration count: ${env.kdfIterations}"
+                }
+                KaspaCrypto.pbkdf2HmacSha256(pass.toCharArray(), salt, env.kdfIterations, 256)
             }
             "wallet-seed-v1" -> {
                 requireNotNull(seedBackupKey32) {
@@ -210,7 +232,11 @@ object KineticBackupEngine {
             } catch (e: Exception) {
                 throw SecurityException("Decryption failed — wrong passphrase or mismatched wallet seed", e)
             }
-            json.decodeFromString<KineticVaultPayload>(plain.toString(Charsets.UTF_8))
+            val decoded = json.decodeFromString<KineticVaultPayload>(plain.toString(Charsets.UTF_8))
+            require(decoded.covenants.size <= MAX_COVENANTS_PER_BACKUP) {
+                "Decrypted .kinetic backup exceeds safety limit of $MAX_COVENANTS_PER_BACKUP covenants"
+            }
+            decoded
         } finally {
             key32.fill(0)
         }
@@ -240,7 +266,7 @@ object KineticBackupEngine {
 
     @Serializable
     data class Kkcv1Recipe(
-        val v: Int = 1,
+        val v: Int = COVENANT_TEMPLATE_VERSION_V2,
         val t: String, // CovenantTemplateId.id
         val n: String, // KaspaNetwork.id
         val l: String, // user label
@@ -293,7 +319,14 @@ object KineticBackupEngine {
     ): TrackedCovenant? {
         val template = CovenantTemplateId.fromId(recipe.t) ?: return null
         val network = KaspaNetwork.entries.firstOrNull { it.id == recipe.n } ?: KaspaNetwork.MAINNET
-        val compiled = runCatching { CovenantCompiler.compile(template, recipe.p, network) }.getOrNull() ?: return null
+        val isLegacyV1 = recipe.v <= COVENANT_TEMPLATE_VERSION_V1
+        val compiled = runCatching {
+            if (isLegacyV1) {
+                LegacyV1ExitReconstructor.reconstructForExitOnly(template, recipe.p, network)
+            } else {
+                CovenantCompiler.compile(template, recipe.p, network)
+            }
+        }.getOrNull() ?: return null
         val canonicalKey = CovenantCompiler.canonicalKeyFor(
             network = network,
             templateId = template,
@@ -319,6 +352,7 @@ object KineticBackupEngine {
             createdAtMs = 0L,
             lastUpdatedAtMs = 0L,
             liveStatus = CovenantStatus.UNCONFIRMED,
+            templateVersion = if (isLegacyV1) COVENANT_TEMPLATE_VERSION_V1 else COVENANT_TEMPLATE_VERSION_V2,
         )
     }
 
@@ -329,6 +363,7 @@ object KineticBackupEngine {
 
     const val KPASS_FORMAT_V1: String = "kaspa-kinetic-pass-v1"
     const val KPASS_QR_FORMAT_V1: String = "kaspa-kinetic-pass-qr-v1"
+    const val KPASS_QR_FORMAT_V2: String = "kaspa-kinetic-pass-qr-v2"
 
     @Serializable
     enum class SharedPassKind {
@@ -403,20 +438,34 @@ object KineticBackupEngine {
         prettyPrint = false
     }
 
+    /** Asserts that a serialized `.kpass` payload contains zero private key / seed material. */
+    fun assertPublicSafeKpassText(raw: String) {
+        require(!FORBIDDEN_PRIVATE_MATERIAL_REGEX.containsMatchIn(raw)) {
+            "Rejected .kpass payload containing forbidden private key or seed material"
+        }
+    }
+
     fun exportSharedPassJson(pass: SharedCovenantPass): String {
         require(pass.templateId != CovenantTemplateId.CLAWBACK_VAULT && pass.kind != SharedPassKind.ALARM_CLAWBACK_PASS) {
             "Clawback Vault cannot be shared via .kpass because it requires the private Alarm key."
         }
-        return prettyJson.encodeToString(pass.copy(createdAtMs = 0L))
+        val encoded = prettyJson.encodeToString(pass.copy(createdAtMs = 0L))
+        assertPublicSafeKpassText(encoded)
+        return encoded
     }
 
     fun exportCompactSharedPassQrJson(pass: SharedCovenantPass): String {
         require(pass.templateId != CovenantTemplateId.CLAWBACK_VAULT && pass.kind != SharedPassKind.ALARM_CLAWBACK_PASS) {
             "Clawback Vault cannot be shared via .kpass because it requires the private Alarm key."
         }
-        return compactQrJson.encodeToString(
+        val qrFormat = if (pass.abiArtifact.compilerVersion == SIL_COMPILER_VERSION) {
+            KPASS_QR_FORMAT_V2
+        } else {
+            KPASS_QR_FORMAT_V1
+        }
+        val encoded = compactQrJson.encodeToString(
             CompactSharedPassQr(
-                format = KPASS_QR_FORMAT_V1,
+                format = qrFormat,
                 kind = pass.kind,
                 network = pass.network,
                 templateId = pass.templateId,
@@ -426,6 +475,8 @@ object KineticBackupEngine {
                 createdAtMs = 0L,
             ),
         )
+        assertPublicSafeKpassText(encoded)
+        return encoded
     }
 
     fun exportKpassBytes(pass: SharedCovenantPass): ByteArray =
@@ -433,13 +484,27 @@ object KineticBackupEngine {
 
     fun parseSharedPassJson(raw: String): SharedCovenantPass {
         val trimmed = raw.trim()
-        val parsed = if (trimmed.contains(KPASS_QR_FORMAT_V1)) {
+        require(trimmed.isNotEmpty() && trimmed.length <= MAX_KPASS_BYTES) {
+            "Invalid .kpass size (must be 1..$MAX_KPASS_BYTES bytes)"
+        }
+        assertPublicSafeKpassText(trimmed)
+        val isCompactQr = trimmed.contains(KPASS_QR_FORMAT_V2) || trimmed.contains(KPASS_QR_FORMAT_V1)
+        val parsed = if (isCompactQr) {
+            require(trimmed.length <= MAX_KPASS_QR_CHARS) {
+                "Compact .kpass QR payload exceeds $MAX_KPASS_QR_CHARS character safety limit"
+            }
             val compact = json.decodeFromString<CompactSharedPassQr>(trimmed)
-            require(compact.format == KPASS_QR_FORMAT_V1) { "Unsupported .kpass QR format: ${compact.format}" }
+            require(compact.format == KPASS_QR_FORMAT_V1 || compact.format == KPASS_QR_FORMAT_V2) {
+                "Unsupported .kpass QR format: ${compact.format}"
+            }
             require(compact.templateId != CovenantTemplateId.CLAWBACK_VAULT && compact.kind != SharedPassKind.ALARM_CLAWBACK_PASS) {
                 "Clawback Vault passes are not supported in .kpass sharing. Only Dead Man's Switch and Recurring Allowance passes can be shared."
             }
-            val compiled = CovenantCompiler.compile(compact.templateId, compact.params, compact.network)
+            val compiled = if (compact.format == KPASS_QR_FORMAT_V1) {
+                LegacyV1ExitReconstructor.reconstructForExitOnly(compact.templateId, compact.params, compact.network)
+            } else {
+                CovenantCompiler.compile(compact.templateId, compact.params, compact.network)
+            }
             SharedCovenantPass(
                 format = KPASS_FORMAT_V1,
                 kind = compact.kind,
@@ -461,17 +526,44 @@ object KineticBackupEngine {
         require(parsed.templateId != CovenantTemplateId.CLAWBACK_VAULT && parsed.kind != SharedPassKind.ALARM_CLAWBACK_PASS) {
             "Clawback Vault passes are not supported in .kpass sharing. Only Dead Man's Switch and Recurring Allowance passes can be shared."
         }
+        require(parsed.label.length <= 128) { "Pass label exceeds 128 character limit" }
+        val covId = parsed.covenantIdHex?.trim()
+        if (!covId.isNullOrEmpty()) {
+            require(covId.length == 64 && covId.all { it.lowercaseChar() in '0'..'9' || it.lowercaseChar() in 'a'..'f' }) {
+                "Invalid 64-char KIP-20 covenantIdHex in .kpass"
+            }
+        }
+        require(
+            CovenantCompiler.verifyRedeemScriptProof(
+                redeemScriptHex = parsed.redeemScriptHex,
+                expectedP2shAddress = parsed.p2shAddress,
+                network = parsed.network,
+            ),
+        ) {
+            "Invalid .kpass: redeemScript BLAKE2b hash does not match p2shAddress"
+        }
         return parsed
     }
 
-    fun parseKpassBytes(bytes: ByteArray): SharedCovenantPass =
-        parseSharedPassJson(bytes.toString(Charsets.UTF_8))
+    fun parseKpassBytes(bytes: ByteArray): SharedCovenantPass {
+        require(bytes.isNotEmpty() && bytes.size <= MAX_KPASS_BYTES) {
+            "Invalid .kpass file size (must be 1..$MAX_KPASS_BYTES bytes)"
+        }
+        return parseSharedPassJson(bytes.toString(Charsets.UTF_8))
+    }
 
     fun toTrackedCovenant(pass: SharedCovenantPass, walletId: String): TrackedCovenant {
         val redeemBytes = KaspaCrypto.hexToBytes(pass.redeemScriptHex)
         val hashHex = KaspaCrypto.bytesToHex(KaspaCrypto.blake2b256(redeemBytes, domainKey = null))
         val key = CovenantCompiler.canonicalKeyFor(pass.network, pass.templateId, pass.covenantIdHex, hashHex)
-        val compiled = runCatching { CovenantCompiler.compile(pass.templateId, pass.params, pass.network) }.getOrNull()
+        val isLegacyV1 = pass.abiArtifact.compilerVersion != SIL_COMPILER_VERSION
+        val compiled = runCatching {
+            if (isLegacyV1) {
+                LegacyV1ExitReconstructor.reconstructForExitOnly(pass.templateId, pass.params, pass.network)
+            } else {
+                CovenantCompiler.compile(pass.templateId, pass.params, pass.network)
+            }
+        }.getOrNull()
         return TrackedCovenant(
             canonicalKey = key,
             walletId = walletId,
@@ -488,6 +580,7 @@ object KineticBackupEngine {
             knownRedeemScriptsHex = listOf(pass.redeemScriptHex),
             liveStatus = CovenantStatus.UNCONFIRMED,
             isSharedPassImport = true,
+            templateVersion = if (isLegacyV1) COVENANT_TEMPLATE_VERSION_V1 else COVENANT_TEMPLATE_VERSION_V2,
         )
     }
 }
@@ -1008,7 +1101,7 @@ object CovenantMergeEngine {
             else -> CovenantStatus.ACTIVE
         }
         CovenantTemplateId.DEAD_MANS_SWITCH -> {
-            val isReady = if (CovenantCompiler.isKeylessTimeBasedDeadMansSwitch(cov.params)) {
+            val isReady = if (cov.isLegacyV1 && CovenantCompiler.isKeylessTimeBasedDeadMansSwitch(cov.params)) {
                 CovenantCompiler.isTimeLockReady(cov.params.inactivityDeadlineMs, pastMedianTimeMs)
             } else {
                 ageDaa >= cov.params.inactivityDaa

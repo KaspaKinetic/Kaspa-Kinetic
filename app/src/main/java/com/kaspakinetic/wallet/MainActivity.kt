@@ -233,6 +233,7 @@ private fun KaspaKineticAppRoot(
             when (event) {
                 Lifecycle.Event.ON_STOP -> {
                     lastBackgroundedMs = System.currentTimeMillis()
+                    walletViewModel.revokeSensitiveAuthGrants()
                     walletViewModel.setAppInForeground(false)
                 }
                 Lifecycle.Event.ON_START -> {
@@ -248,6 +249,7 @@ private fun KaspaKineticAppRoot(
                         else -> (System.currentTimeMillis() - stoppedAt) >= timeout.minutes * 60_000L
                     }
                     if (shouldLock) {
+                        walletViewModel.revokeSensitiveAuthGrants()
                         isAppLocked = true
                     }
                 }
@@ -308,21 +310,41 @@ private fun KaspaKineticAppRoot(
     var dismissedUpdatePromptThisSession by rememberSaveable { mutableStateOf(false) }
 
     fun requestAuth(onAuthorized: () -> Unit) {
-        when {
-            walletState.hasPin -> {
-                pendingPinAuthAction = onAuthorized
+        when (
+            com.kaspakinetic.wallet.core.security.AuthPolicyEvaluator.evaluate(
+                hasPin = walletState.hasPin,
+                biometricsEnabled = walletState.prefs.biometricsEnabled,
+                biometricAvailable = SecureVault.isBiometricAvailable(activity),
+            )
+        ) {
+            com.kaspakinetic.wallet.core.security.AuthPolicyDecision.REQUIRE_PIN -> {
+                pendingPinAuthAction = {
+                    walletViewModel.grantInteractiveAuthForActiveWallet()
+                    onAuthorized()
+                }
             }
-            walletState.prefs.biometricsEnabled && SecureVault.isBiometricAvailable(activity) -> {
+            com.kaspakinetic.wallet.core.security.AuthPolicyDecision.REQUIRE_BIOMETRIC -> {
                 SecureVault.promptBiometric(
                     activity = activity,
                     title = walletStrings.appName,
                     subtitle = walletStrings.biometricsDesc,
                     negativeButtonText = kineticStrings.cancel,
-                    onSuccess = onAuthorized,
+                    onSuccess = {
+                        walletViewModel.grantInteractiveAuthForActiveWallet()
+                        onAuthorized()
+                    },
                     onFallbackOrError = {},
                 )
             }
-            else -> onAuthorized()
+            com.kaspakinetic.wallet.core.security.AuthPolicyDecision.FAIL_CLOSED_BIOMETRIC_UNAVAILABLE -> {
+                // HW-01: Fail closed! Never authorize silently when biometrics are enabled but unavailable.
+                walletViewModel.showMessage(
+                    "Biometric authentication is enabled but unavailable on this device. Set a 6-digit PIN in Settings or restore biometrics before signing.",
+                )
+            }
+            com.kaspakinetic.wallet.core.security.AuthPolicyDecision.ALLOW_UNPROTECTED -> {
+                onAuthorized()
+            }
         }
     }
 
@@ -915,6 +937,7 @@ private fun KaspaKineticAppRoot(
                     action()
                 },
                 onDismiss = { pendingPinAuthAction = null },
+                remainingLockoutMsProvider = { walletViewModel.remainingPinLockoutMs() },
             )
         }
 
@@ -928,6 +951,7 @@ private fun KaspaKineticAppRoot(
                 allowBiometrics = walletState.prefs.biometricsEnabled,
                 onVerifyPin = { walletViewModel.verifyPin(it) },
                 onVerifiedSuccess = { isAppLocked = false },
+                remainingLockoutMsProvider = { walletViewModel.remainingPinLockoutMs() },
             )
         }
 

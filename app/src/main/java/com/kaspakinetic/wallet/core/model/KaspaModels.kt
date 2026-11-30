@@ -202,7 +202,7 @@ data class NodeEndpoint(
 @Serializable
 data class NodeConfig(
     val network: KaspaNetwork = KaspaNetwork.MAINNET,
-    val connectionMode: NodeConnectionMode = NodeConnectionMode.AUTOMATIC_SCAN,
+    val connectionMode: NodeConnectionMode = NodeConnectionMode.TLS_ONLY,
     val useCustomNode: Boolean = false,
     val customGrpcHostPort: String = "",
     val customGrpcUseTls: Boolean = true,
@@ -393,6 +393,9 @@ data class PreparedTx(
     val isCompound: Boolean = false,
     val isBurn: Boolean = false,
     val isMinerDonation: Boolean = false,
+    val network: KaspaNetwork = KaspaNetwork.MAINNET,
+    val walletId: String = "",
+    val sessionEpoch: Long = 0L,
 )
 
 data class SignedTx(

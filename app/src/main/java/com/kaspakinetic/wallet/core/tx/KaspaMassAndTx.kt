@@ -68,8 +68,59 @@ object KaspaMassAndTx {
     val SUBNETWORK_ID_NATIVE: ByteArray = ByteArray(20)
     const val SUBNETWORK_ID_NATIVE_HEX = "0000000000000000000000000000000000000000"
 
-    // High-fee typo guard for normal sends (explicitly bypassed ONLY inside Miner Donation mode)
+    // High-fee typo guards for normal sends (explicitly bypassed ONLY inside Miner Donation mode)
     const val HIGH_FEE_ABSOLUTE_GUARD_SOMPI: Long = 10L * SOMPI_PER_KAS // 10 KAS
+    const val SMALL_SEND_ABSOLUTE_FEE_CAP_SOMPI: Long = 5_000_000L // 0.05 KAS cap for < 1 KAS transfers
+    const val TINY_SEND_ABSOLUTE_FEE_CAP_SOMPI: Long = 500_000L // 0.005 KAS cap for < 0.01 KAS transfers
+    const val MAX_SAFE_RPC_FEE_RATE_SOMPI_PER_GRAM: Double = 10_000.0
+
+    /**
+     * Clamps untrusted RPC fee-rate suggestions into `[1.0, MAX_SAFE_RPC_FEE_RATE_SOMPI_PER_GRAM]`.
+     * Rejects non-finite or non-positive values cleanly.
+     */
+    fun clampUntrustedFeeRate(rawRate: Double): Double {
+        if (!rawRate.isFinite() || rawRate <= 0.0) return 1.0
+        return rawRate.coerceIn(1.0, MAX_SAFE_RPC_FEE_RATE_SOMPI_PER_GRAM)
+    }
+
+    internal fun checkedAddSompi(a: Long, b: Long): Long {
+        require(a >= 0L && b >= 0L) { "Negative sompi value rejected" }
+        val sum = a + b
+        if (sum < a) throw ArithmeticException("Sompi integer overflow")
+        return sum
+    }
+
+    internal fun isStandardSchnorrP2pkScript(spk: ByteArray): Boolean =
+        spk.size == 34 && spk[0] == 0x20.toByte() && spk[33] == KaspaAddress.OP_CHECKSIG
+
+    private fun validateOrdinarySpendUtxos(utxos: List<UtxoItem>, network: KaspaNetwork): Long {
+        require(utxos.isNotEmpty()) { "No spendable UTXOs available" }
+        require(utxos.size <= MAX_INPUTS_PER_TX) { "Input count exceeds MAX_INPUTS_PER_TX ($MAX_INPUTS_PER_TX)" }
+        val seenOutpoints = HashSet<String>(utxos.size)
+        var total = 0L
+        for (u in utxos) {
+            require(!u.isCoinbase) { "Coinbase UTXO cannot be spent on ordinary path" }
+            require(u.amountSompi > 0L) { "Invalid non-positive UTXO amount" }
+            require(u.index >= 0) { "Invalid negative UTXO outpoint index" }
+            require(u.covenantId.isNullOrBlank()) { "Covenant-bound UTXO cannot be spent via ordinary send" }
+            val outpointNorm = "${u.transactionId.trim().lowercase()}:${u.index}"
+            require(seenOutpoints.add(outpointNorm)) { "Duplicate input outpoint detected: $outpointNorm" }
+            require(u.scriptPublicKeyVersion == 0) { "Unsupported scriptPublicKey version ${u.scriptPublicKeyVersion}" }
+            val spk = runCatching { KaspaCrypto.hexToBytes(u.scriptPublicKeyHex) }.getOrNull()
+                ?: throw IllegalArgumentException("Malformed input scriptPublicKeyHex")
+            require(isStandardSchnorrP2pkScript(spk)) { "Non-P2PK input script rejected on ordinary send path" }
+            val decodedInputAddr = KaspaAddress.decode(u.address)
+                ?: throw IllegalArgumentException("Invalid input Kaspa address")
+            require(decodedInputAddr.prefix == network.hrp) {
+                "Input address network prefix does not match ${network.id}"
+            }
+            require(decodedInputAddr.toScriptPublicKey().contentEquals(spk)) {
+                "Input scriptPublicKey does not match input address"
+            }
+            total = checkedAddSompi(total, u.amountSompi)
+        }
+        return total
+    }
 
     data class CovenantBinding(
         val authorizingInput: Int,
@@ -535,6 +586,8 @@ object KaspaMassAndTx {
         isBurn: Boolean = false,
         overrideFeeSompi: Long? = null,
         allowHighFeeDonation: Boolean = false,
+        walletId: String = "",
+        sessionEpoch: Long = 0L,
     ): PreparedTx {
         val decodedRecipient = KaspaAddress.decode(recipientAddress)
             ?: throw IllegalArgumentException("Invalid recipient Kaspa address")
@@ -543,10 +596,26 @@ object KaspaMassAndTx {
         require(decodedRecipient.prefix == network.hrp && decodedChange.prefix == network.hrp) {
             "Address network prefix does not match ${network.id}"
         }
-        require(feeRate.isFinite() && feeRate >= 1.0) { "Invalid fee rate" }
+        require(feeRate.isFinite() && feeRate >= 1.0 && feeRate <= MAX_SAFE_RPC_FEE_RATE_SOMPI_PER_GRAM) {
+            "Invalid or excessive fee rate"
+        }
+        if (overrideFeeSompi != null) {
+            require(overrideFeeSompi > 0L) { "Override fee must be positive" }
+        }
 
-        val spendablePool = (customSelectedUtxos?.takeIf { it.isNotEmpty() } ?: availableUtxos)
-            .filter { !it.isCoinbase && it.amountSompi > 0L }
+        val rawPool = (customSelectedUtxos?.takeIf { it.isNotEmpty() } ?: availableUtxos)
+            .filter { !it.isCoinbase && it.amountSompi > 0L && it.covenantId.isNullOrBlank() }
+        // Deduplicate pool by normalized outpoint before sorting (and fail closed if custom selection has dupes)
+        if (customSelectedUtxos != null && customSelectedUtxos.isNotEmpty()) {
+            val seen = HashSet<String>(rawPool.size)
+            for (u in rawPool) {
+                require(seen.add("${u.transactionId.trim().lowercase()}:${u.index}")) {
+                    "Duplicate input outpoint in selected UTXOs"
+                }
+            }
+        }
+        val spendablePool = rawPool
+            .distinctBy { "${it.transactionId.trim().lowercase()}:${it.index}" }
             .sortedByDescending { it.amountSompi }
         require(spendablePool.isNotEmpty()) { "No spendable UTXOs available" }
 
@@ -555,12 +624,14 @@ object KaspaMassAndTx {
 
         if (sendAll) {
             val selected = spendablePool.take(MAX_INPUTS_PER_TX)
-            val totalInput = selected.sumOf { it.amountSompi }
+            val totalInput = validateOrdinarySpendUtxos(selected, network)
             var fee = overrideFeeSompi ?: 2_000L
             var finalMass = MassBreakdown(0, 0, 0, 0)
             var finalAmount = 0L
+            var converged = false
 
             for (iter in 0 until 8) {
+                require(fee > 0L && fee < totalInput) { "Insufficient funds to cover transaction fee" }
                 val outAmt = totalInput - fee
                 require(outAmt >= DUST_LIMIT_SOMPI) { "Insufficient funds to cover transaction fee" }
                 val candidate = buildRawTx(
@@ -575,22 +646,30 @@ object KaspaMassAndTx {
                 if (fee >= requiredFee) {
                     finalMass = mass
                     finalAmount = outAmt
+                    converged = true
                     break
                 }
                 fee = requiredFee
             }
-            if (!allowHighFeeDonation) {
-                validateNormalSendFeeGuard(fee, finalAmount)
-            }
+            require(converged) { "Unable to converge send-all transaction fee and mass" }
             val actualFee = totalInput - finalAmount
+            if (!allowHighFeeDonation) {
+                validateNormalSendFeeGuard(actualFee, finalAmount)
+            }
+            require(checkedAddSompi(finalAmount, actualFee) == totalInput) { "Conservation invariant violated" }
             val reviewHash = computeReviewHash(
                 network = network,
+                walletId = walletId,
+                sessionEpoch = sessionEpoch,
                 recipient = decodedRecipient.encode(),
                 changeAddr = decodedChange.encode(),
                 amount = finalAmount,
                 change = 0L,
                 fee = actualFee,
                 mass = finalMass.normalizedMass,
+                isSendAll = true,
+                isBurn = isBurn,
+                isMinerDonation = allowHighFeeDonation,
                 selected = selected,
             )
             return PreparedTx(
@@ -607,6 +686,9 @@ object KaspaMassAndTx {
                 isSendAll = true,
                 isBurn = isBurn,
                 isMinerDonation = allowHighFeeDonation,
+                network = network,
+                walletId = walletId,
+                sessionEpoch = sessionEpoch,
             )
         }
 
@@ -622,13 +704,13 @@ object KaspaMassAndTx {
         val fixedSelection = customSelectedUtxos != null && customSelectedUtxos.isNotEmpty()
         if (fixedSelection) {
             selected.addAll(spendablePool.take(MAX_INPUTS_PER_TX))
-            totalInput = selected.sumOf { it.amountSompi }
+            totalInput = validateOrdinarySpendUtxos(selected, network)
             cursor = selected.size
         }
 
         var converged = false
         for (step in 0 until 16) {
-            while (totalInput < amountSompi + fee) {
+            while (totalInput < checkedAddSompi(amountSompi, fee)) {
                 if (fixedSelection || cursor >= spendablePool.size) {
                     throw IllegalStateException("Insufficient spendable funds")
                 }
@@ -637,7 +719,7 @@ object KaspaMassAndTx {
                 }
                 val next = spendablePool[cursor++]
                 selected.add(next)
-                totalInput += next.amountSompi
+                totalInput = checkedAddSompi(totalInput, next.amountSompi)
             }
 
             val provisionalChange = totalInput - amountSompi - fee
@@ -666,19 +748,29 @@ object KaspaMassAndTx {
             fee = requiredFee
         }
         require(converged) { "Unable to converge transaction fee and mass" }
+        val validatedTotal = validateOrdinarySpendUtxos(selected, network)
+        require(validatedTotal == totalInput) { "Selected input total mismatch" }
 
         val finalFee = totalInput - amountSompi - finalChange
         if (!allowHighFeeDonation) {
             validateNormalSendFeeGuard(finalFee, amountSompi)
         }
+        require(checkedAddSompi(checkedAddSompi(amountSompi, finalChange), finalFee) == totalInput) {
+            "Conservation invariant violated"
+        }
         val reviewHash = computeReviewHash(
             network = network,
+            walletId = walletId,
+            sessionEpoch = sessionEpoch,
             recipient = decodedRecipient.encode(),
             changeAddr = decodedChange.encode(),
             amount = amountSompi,
             change = finalChange,
             fee = finalFee,
             mass = finalMass.normalizedMass,
+            isSendAll = false,
+            isBurn = isBurn,
+            isMinerDonation = allowHighFeeDonation,
             selected = selected,
         )
         return PreparedTx(
@@ -695,6 +787,9 @@ object KaspaMassAndTx {
             isSendAll = false,
             isBurn = isBurn,
             isMinerDonation = allowHighFeeDonation,
+            network = network,
+            walletId = walletId,
+            sessionEpoch = sessionEpoch,
         )
     }
 
@@ -704,6 +799,8 @@ object KaspaMassAndTx {
         destinationAddress: String,
         feeRate: Double,
         overrideFeeSompi: Long? = null,
+        walletId: String = "",
+        sessionEpoch: Long = 0L,
     ): PreparedTx {
         require(utxosToCompound.size >= 2) { "Select at least 2 UTXOs to compound" }
         val base = prepareSend(
@@ -717,6 +814,8 @@ object KaspaMassAndTx {
             customSelectedUtxos = utxosToCompound.take(MAX_INPUTS_PER_TX),
             overrideFeeSompi = overrideFeeSompi,
             allowHighFeeDonation = false,
+            walletId = walletId,
+            sessionEpoch = sessionEpoch,
         )
         return base.copy(isCompound = true)
     }
@@ -731,14 +830,18 @@ object KaspaMassAndTx {
         selfAddress: String,
         donationFeeSompi: Long,
         minNetworkFeeRate: Double = 1.0,
+        walletId: String = "",
+        sessionEpoch: Long = 0L,
     ): PreparedTx {
         require(donationFeeSompi >= 1_000L) { "Donation per split must be at least 0.00001 KAS" }
         val spendable = availableUtxos
-            .filter { !it.isCoinbase && it.amountSompi > 0L }
+            .filter { !it.isCoinbase && it.amountSompi > 0L && it.covenantId.isNullOrBlank() }
+            .distinctBy { "${it.transactionId.trim().lowercase()}:${it.index}" }
             .sortedByDescending { it.amountSompi }
             .take(MAX_INPUTS_PER_TX)
         require(spendable.isNotEmpty()) { "No spendable UTXOs available for miner donation" }
-        val total = spendable.sumOf { it.amountSompi }
+        val total = spendable.fold(0L) { acc, u -> checkedAddSompi(acc, u.amountSompi) }
+        require(donationFeeSompi < total) { "Insufficient balance for miner donation split" }
         val returnAmount = total - donationFeeSompi
         require(returnAmount >= DUST_LIMIT_SOMPI) {
             "Remaining balance returning to your wallet would fall below dust limit (0.0001 KAS)"
@@ -749,24 +852,43 @@ object KaspaMassAndTx {
             recipientAddress = selfAddress,
             changeAddress = selfAddress,
             amountSompi = returnAmount,
-            feeRate = minNetworkFeeRate.coerceAtLeast(1.0),
+            feeRate = clampUntrustedFeeRate(minNetworkFeeRate),
             sendAll = true,
             customSelectedUtxos = spendable,
             overrideFeeSompi = donationFeeSompi,
             allowHighFeeDonation = true,
+            walletId = walletId,
+            sessionEpoch = sessionEpoch,
         )
     }
 
-    private fun validateNormalSendFeeGuard(feeSompi: Long, amountSompi: Long) {
+    internal fun validateNormalSendFeeGuard(feeSompi: Long, amountSompi: Long) {
+        require(feeSompi > 0L) { "Transaction fee must be positive" }
         if (feeSompi > HIGH_FEE_ABSOLUTE_GUARD_SOMPI) {
             throw IllegalStateException(
                 "High-fee safety guard triggered: fee (${feeSompi / SOMPI_PER_KAS.toDouble()} KAS) exceeds 10 KAS limit for standard transfers.",
             )
         }
-        if (amountSompi >= SOMPI_PER_KAS && feeSompi > amountSompi / 2L) {
-            throw IllegalStateException(
-                "High-fee safety guard triggered: fee is abnormally large relative to transfer amount.",
-            )
+        if (amountSompi >= SOMPI_PER_KAS) {
+            if (feeSompi > amountSompi / 2L) {
+                throw IllegalStateException(
+                    "High-fee safety guard triggered: fee is abnormally large relative to transfer amount.",
+                )
+            }
+        } else {
+            // < 1 KAS transfer guard: enforce both absolute cap (0.05 KAS) and proportional 50% cap
+            // down to 0.01 KAS (with a 0.005 KAS absolute cap for tiny < 0.01 KAS transfers).
+            if (feeSompi > SMALL_SEND_ABSOLUTE_FEE_CAP_SOMPI) {
+                throw IllegalStateException(
+                    "High-fee safety guard triggered: fee (${feeSompi / SOMPI_PER_KAS.toDouble()} KAS) exceeds 0.05 KAS cap for transfers under 1 KAS.",
+                )
+            }
+            val subKasCap = if (amountSompi >= 1_000_000L) amountSompi / 2L else TINY_SEND_ABSOLUTE_FEE_CAP_SOMPI
+            if (feeSompi > subKasCap) {
+                throw IllegalStateException(
+                    "High-fee safety guard triggered: fee (${feeSompi / SOMPI_PER_KAS.toDouble()} KAS) is abnormally large for this sub-1 KAS transfer.",
+                )
+            }
         }
     }
 
@@ -791,27 +913,105 @@ object KaspaMassAndTx {
 
     fun signPreparedTransaction(
         prepared: PreparedTx,
+        expectedNetwork: KaspaNetwork? = null,
+        expectedWalletId: String? = null,
+        expectedSessionEpoch: Long? = null,
+        ownedChangeAddresses: Set<String>? = null,
         keyLookup: (address: String) -> ByteArray?,
     ): SignedTx {
+        // HW-04: Full signing-boundary revalidation (fail closed on any mismatch or tampering)
+        if (expectedNetwork != null && prepared.network != expectedNetwork) {
+            throw SecurityException("Prepared transaction network (${prepared.network.id}) does not match active network (${expectedNetwork.id})")
+        }
+        if (!expectedWalletId.isNullOrBlank() && prepared.walletId != expectedWalletId) {
+            throw SecurityException("Prepared transaction wallet scope mismatch")
+        }
+        if (expectedSessionEpoch != null && prepared.sessionEpoch != expectedSessionEpoch) {
+            throw SecurityException("Prepared transaction expired after wallet/network switch")
+        }
+
+        val recomputedTotalIn = validateOrdinarySpendUtxos(prepared.selectedUtxos, prepared.network)
+        if (recomputedTotalIn != prepared.totalInputSompi) {
+            throw SecurityException("Prepared transaction totalInputSompi mismatch")
+        }
+
         val decodedRecipient = KaspaAddress.decode(prepared.recipientAddress)
             ?: throw IllegalArgumentException("Invalid recipient address")
         val decodedChange = KaspaAddress.decode(prepared.changeAddress)
             ?: throw IllegalArgumentException("Invalid change address")
+        require(decodedRecipient.prefix == prepared.network.hrp && decodedChange.prefix == prepared.network.hrp) {
+            "Prepared output address network prefix mismatch"
+        }
+        require(prepared.amountSompi >= DUST_LIMIT_SOMPI) { "Prepared amount below dust limit" }
+        require(prepared.changeSompi == 0L || prepared.changeSompi >= DUST_LIMIT_SOMPI) {
+            "Prepared change output is negative or below dust limit"
+        }
+        require(prepared.feeSompi > 0L) { "Prepared fee must be positive" }
+        if (prepared.isSendAll && prepared.changeSompi != 0L) {
+            throw SecurityException("Send-all transaction must not carry a change output")
+        }
+        val recomputedTotalOut = checkedAddSompi(prepared.amountSompi, prepared.changeSompi)
+        if (checkedAddSompi(recomputedTotalOut, prepared.feeSompi) != recomputedTotalIn) {
+            throw SecurityException("Prepared transaction conservation invariant failed (inputs != outputs + fee)")
+        }
+        if (prepared.changeSompi > 0L && ownedChangeAddresses != null && prepared.changeAddress !in ownedChangeAddresses) {
+            throw SecurityException("Prepared change address does not belong to the active wallet")
+        }
+        if (!prepared.isMinerDonation) {
+            validateNormalSendFeeGuard(prepared.feeSompi, prepared.amountSompi)
+        }
 
         val outputs = ArrayList<TxOutput>(2).apply {
-            add(TxOutput(prepared.amountSompi, 0, decodedRecipient.toScriptPublicKey(), prepared.recipientAddress))
+            add(TxOutput(prepared.amountSompi, 0, decodedRecipient.toScriptPublicKey(), decodedRecipient.encode()))
             if (prepared.changeSompi > 0L) {
-                add(TxOutput(prepared.changeSompi, 0, decodedChange.toScriptPublicKey(), prepared.changeAddress))
+                add(TxOutput(prepared.changeSompi, 0, decodedChange.toScriptPublicKey(), decodedChange.encode()))
             }
         }
+        val placeholderCandidate = buildRawTx(prepared.selectedUtxos, outputs, placeholderSigs = true)
+        val recomputedMass = calculateMass(placeholderCandidate)
+        require(recomputedMass.normalizedMass <= MAX_STANDARD_TX_MASS) {
+            "Prepared transaction mass exceeds standard limit"
+        }
+        if (recomputedMass.normalizedMass != prepared.massBreakdown.normalizedMass) {
+            throw SecurityException("Prepared transaction mass mismatch")
+        }
+        val expectedReviewHash = computeReviewHash(
+            network = prepared.network,
+            walletId = prepared.walletId,
+            sessionEpoch = prepared.sessionEpoch,
+            recipient = decodedRecipient.encode(),
+            changeAddr = decodedChange.encode(),
+            amount = prepared.amountSompi,
+            change = prepared.changeSompi,
+            fee = prepared.feeSompi,
+            mass = recomputedMass.normalizedMass,
+            isSendAll = prepared.isSendAll,
+            isBurn = prepared.isBurn,
+            isMinerDonation = prepared.isMinerDonation,
+            selected = prepared.selectedUtxos,
+        )
+        if (!MessageDigest.isEqual(
+                expectedReviewHash.toByteArray(Charsets.UTF_8),
+                prepared.reviewHash.toByteArray(Charsets.UTF_8),
+            )
+        ) {
+            throw SecurityException("Prepared transaction reviewHash verification failed")
+        }
+
         val unsigned = buildRawTx(prepared.selectedUtxos, outputs, placeholderSigs = false)
         val signedInputs = ArrayList<TxInput>(unsigned.inputs.size)
 
         for (i in unsigned.inputs.indices) {
             val inp = unsigned.inputs[i]
+            val inputSpk = KaspaCrypto.hexToBytes(inp.utxo.scriptPublicKeyHex)
+            val expectedXOnlyPubKey = inputSpk.copyOfRange(1, 33)
             val privKey = keyLookup(inp.utxo.address)
                 ?: throw IllegalStateException("Signing key not found for input address ${inp.utxo.address}")
             try {
+                val derivedXOnly = KaspaCrypto.xOnlyPublicKey(privKey)
+                if (!derivedXOnly.contentEquals(expectedXOnlyPubKey)) {
+                    throw SecurityException("Derived private key does not match input #$i scriptPublicKey")
+                }
                 val sigHash = computeSigHashAll(unsigned, i)
                 val sig64 = KaspaCrypto.signSchnorr(privKey, sigHash)
                 // Signature script: OP_DATA_65 (0x41) || 64-byte Schnorr sig || SigHashAll (0x01)
@@ -839,9 +1039,9 @@ object KaspaMassAndTx {
         return SignedTx(
             transactionId = txId,
             feeSompi = prepared.feeSompi,
-            mass = prepared.massBreakdown.normalizedMass,
+            mass = recomputedMass.normalizedMass,
             submitJson = submitJson,
-            reviewHash = prepared.reviewHash,
+            reviewHash = expectedReviewHash,
             outputs = outSummaries,
         )
     }
@@ -974,25 +1174,42 @@ object KaspaMassAndTx {
         return root.toString()
     }
 
-    private fun computeReviewHash(
+    internal fun computeReviewHash(
         network: KaspaNetwork,
+        walletId: String,
+        sessionEpoch: Long,
         recipient: String,
         changeAddr: String,
         amount: Long,
         change: Long,
         fee: Long,
         mass: Long,
+        isSendAll: Boolean,
+        isBurn: Boolean,
+        isMinerDonation: Boolean,
         selected: List<UtxoItem>,
     ): String {
         val canonical = buildString {
+            append("v2|")
             append(network.id).append('|')
+            append(walletId).append('|')
+            append(sessionEpoch).append('|')
             append(recipient).append('|')
             append(changeAddr).append('|')
             append(amount).append('|')
             append(change).append('|')
             append(fee).append('|')
             append(mass).append('|')
-            selected.forEach { append(it.transactionId).append(':').append(it.index).append(',') }
+            append(isSendAll).append('|')
+            append(isBurn).append('|')
+            append(isMinerDonation).append('|')
+            selected.forEach {
+                append(it.transactionId.trim().lowercase())
+                    .append(':').append(it.index)
+                    .append(':').append(it.amountSompi)
+                    .append(':').append(it.scriptPublicKeyHex.trim().lowercase())
+                    .append(',')
+            }
         }
         val digest = MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
         return KaspaCrypto.bytesToHex(digest)

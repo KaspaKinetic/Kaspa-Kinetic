@@ -40,6 +40,80 @@ object KaspaScriptVm {
     private const val MAX_TX_IN_SEQUENCE_NUM = -1L // u64::MAX
     private const val SEQUENCE_LOCK_TIME_DISABLED = 1L shl 63
     private const val SEQUENCE_LOCK_TIME_MASK = 0x0000_0000_FFFF_FFFFL
+    private val ZERO_HASH_32 = ByteArray(32)
+
+    /**
+     * Exact mirror of `rusty-kaspa`'s `crypto/txscript/src/covenants.rs::CovenantsContext`:
+     * - `inputAuthOutputs[inputIdx]`: transaction output indices that declare `authorizingInput == inputIdx`
+     *   AND match `inputs[inputIdx].utxo.covenantId` (continuation outputs only; genesis outputs are excluded).
+     * - `sharedInputs[covIdHex]`: all input indices carrying non-null `covenantId == covIdHex`.
+     * - `sharedOutputs[covIdHex]`: all continuation output indices carrying `covenantId == covIdHex`.
+     */
+    private class CovenantsContext(
+        val inputAuthOutputs: Map<Int, List<Int>>,
+        val sharedInputs: Map<String, List<Int>>,
+        val sharedOutputs: Map<String, List<Int>>,
+    ) {
+        fun numAuthOutputs(inputIdx: Int): Int = inputAuthOutputs[inputIdx]?.size ?: 0
+
+        fun authOutputIndex(inputIdx: Int, k: Int): Int {
+            val list = inputAuthOutputs[inputIdx].orEmpty()
+            if (k !in list.indices) {
+                error("OP_AUTHOUTPUTIDX out of bounds: k=$k for input=$inputIdx (authOutputs=${list.size})")
+            }
+            return list[k]
+        }
+
+        fun numCovenantInputs(covIdHex: String): Int = sharedInputs[covIdHex]?.size ?: 0
+
+        fun covenantInputIndex(covIdHex: String, k: Int): Int {
+            val list = sharedInputs[covIdHex].orEmpty()
+            if (k !in list.indices) {
+                error("OP_COVINPUTIDX out of bounds: k=$k for covenant=$covIdHex (inputs=${list.size})")
+            }
+            return list[k]
+        }
+
+        fun numCovenantOutputs(covIdHex: String): Int = sharedOutputs[covIdHex]?.size ?: 0
+
+        fun covenantOutputIndex(covIdHex: String, k: Int): Int {
+            val list = sharedOutputs[covIdHex].orEmpty()
+            if (k !in list.indices) {
+                error("OP_COVOUTPUTIDX out of bounds: k=$k for covenant=$covIdHex (outputs=${list.size})")
+            }
+            return list[k]
+        }
+
+        companion object {
+            fun fromTx(tx: KaspaMassAndTx.RawTx): CovenantsContext {
+                val inputAuth = HashMap<Int, MutableList<Int>>()
+                val sharedIn = HashMap<String, MutableList<Int>>()
+                val sharedOut = HashMap<String, MutableList<Int>>()
+
+                for ((i, inp) in tx.inputs.withIndex()) {
+                    val cid = inp.utxo.covenantId?.trim()?.lowercase()?.takeIf { it.length == 64 }
+                    if (cid != null) {
+                        sharedIn.getOrPut(cid) { ArrayList() }.add(i)
+                    }
+                }
+                for ((outIdx, out) in tx.outputs.withIndex()) {
+                    val cov = out.covenant ?: continue
+                    val authIdx = cov.authorizingInput
+                    if (authIdx !in tx.inputs.indices) {
+                        error("Output #$outIdx authorizingInput=$authIdx out of bounds")
+                    }
+                    val outCid = cov.covenantIdHex.trim().lowercase()
+                    val inCid = tx.inputs[authIdx].utxo.covenantId?.trim()?.lowercase()?.takeIf { it.length == 64 }
+                    // Continuation case only: authorizing input already carries the same covenant_id
+                    if (inCid != null && inCid == outCid) {
+                        inputAuth.getOrPut(authIdx) { ArrayList() }.add(outIdx)
+                        sharedOut.getOrPut(outCid) { ArrayList() }.add(outIdx)
+                    }
+                }
+                return CovenantsContext(inputAuth, sharedIn, sharedOut)
+            }
+        }
+    }
 
     private class VmDiagnostics {
         var lastFalseReason: String? = null
@@ -234,6 +308,7 @@ object KaspaScriptVm {
         var pc = 0
         var units = 0L
         val condStack = ArrayDeque<Boolean>()
+        val covCtx = CovenantsContext.fromTx(tx)
 
         fun isExecuting(): Boolean = condStack.all { it }
         fun pop(): ByteArray {
@@ -599,6 +674,20 @@ object KaspaScriptVm {
                     diag.lastIntrospectionKind = "SPK"
                     stack.addLast(encodeVersionedSpk(o.scriptPublicKeyVersion, o.scriptPublicKey))
                 }
+                KaspaOpcodes.OP_AUTHOUTPUTCOUNT -> {
+                    val idx = popInt().toInt()
+                    if (idx !in tx.inputs.indices) error("OP_AUTHOUTPUTCOUNT index $idx out of range")
+                    diag.lastIntrospectionKind = "COV"
+                    pushInt(covCtx.numAuthOutputs(idx).toLong())
+                }
+                KaspaOpcodes.OP_AUTHOUTPUTIDX -> {
+                    // Exact rusty-kaspa pop_items([input_idx, k]): input_idx pushed first, k pushed on top!
+                    val k = popInt().toInt()
+                    val idx = popInt().toInt()
+                    if (idx !in tx.inputs.indices) error("OP_AUTHOUTPUTIDX index $idx out of range")
+                    diag.lastIntrospectionKind = "COV"
+                    pushInt(covCtx.authOutputIndex(idx, k).toLong())
+                }
                 KaspaOpcodes.OP_NUM2BIN -> {
                     val size = popInt().toInt()
                     if (size < 0 || size > 8) error("OP_NUM2BIN size $size out of range 0..8")
@@ -630,18 +719,55 @@ object KaspaScriptVm {
                 KaspaOpcodes.OP_INPUTCOVENANTID -> {
                     val idx = popInt().toInt()
                     if (idx !in tx.inputs.indices) error("OP_INPUTCOVENANTID index $idx out of range")
-                    val covHex = tx.inputs[idx].utxo.covenantId
-                        ?: error("Input $idx has no covenant_id")
+                    val covHex = tx.inputs[idx].utxo.covenantId?.trim()?.takeIf { it.length == 64 }
                     diag.lastIntrospectionKind = "COV"
-                    stack.addLast(KaspaCrypto.hexToBytes(covHex))
+                    // Exact rusty-kaspa semantics: unbound inputs evaluate to 32 zero bytes (ZERO_HASH)
+                    stack.addLast(if (covHex != null) KaspaCrypto.hexToBytes(covHex) else ZERO_HASH_32.copyOf())
+                }
+                KaspaOpcodes.OP_COVINPUTCOUNT -> {
+                    val covBytes = pop()
+                    if (covBytes.size != 32) error("OP_COVINPUTCOUNT expects 32-byte covenant_id, got ${covBytes.size}")
+                    val covHex = KaspaCrypto.bytesToHex(covBytes).lowercase()
+                    diag.lastIntrospectionKind = "COV"
+                    pushInt(covCtx.numCovenantInputs(covHex).toLong())
+                }
+                KaspaOpcodes.OP_COVINPUTIDX -> {
+                    val k = popInt().toInt()
+                    val covBytes = pop()
+                    if (covBytes.size != 32) error("OP_COVINPUTIDX expects 32-byte covenant_id, got ${covBytes.size}")
+                    val covHex = KaspaCrypto.bytesToHex(covBytes).lowercase()
+                    diag.lastIntrospectionKind = "COV"
+                    pushInt(covCtx.covenantInputIndex(covHex, k).toLong())
+                }
+                KaspaOpcodes.OP_COVOUTPUTCOUNT -> {
+                    val covBytes = pop()
+                    if (covBytes.size != 32) error("OP_COVOUTPUTCOUNT expects 32-byte covenant_id, got ${covBytes.size}")
+                    val covHex = KaspaCrypto.bytesToHex(covBytes).lowercase()
+                    diag.lastIntrospectionKind = "COV"
+                    pushInt(covCtx.numCovenantOutputs(covHex).toLong())
+                }
+                KaspaOpcodes.OP_COVOUTPUTIDX -> {
+                    val k = popInt().toInt()
+                    val covBytes = pop()
+                    if (covBytes.size != 32) error("OP_COVOUTPUTIDX expects 32-byte covenant_id, got ${covBytes.size}")
+                    val covHex = KaspaCrypto.bytesToHex(covBytes).lowercase()
+                    diag.lastIntrospectionKind = "COV"
+                    pushInt(covCtx.covenantOutputIndex(covHex, k).toLong())
                 }
                 KaspaOpcodes.OP_OUTPUTCOVENANTID -> {
                     val idx = popInt().toInt()
                     if (idx !in tx.outputs.indices) error("OP_OUTPUTCOVENANTID index $idx out of range")
-                    val cov = tx.outputs[idx].covenant
-                        ?: error("Output $idx has no covenant binding")
+                    val covHex = tx.outputs[idx].covenant?.covenantIdHex?.trim()?.takeIf { it.length == 64 }
                     diag.lastIntrospectionKind = "COV"
-                    stack.addLast(KaspaCrypto.hexToBytes(cov.covenantIdHex))
+                    // Exact rusty-kaspa semantics: unbound outputs evaluate to 32 zero bytes (ZERO_HASH)
+                    stack.addLast(if (covHex != null) KaspaCrypto.hexToBytes(covHex) else ZERO_HASH_32.copyOf())
+                }
+                KaspaOpcodes.OP_OUTPUTAUTHORIZINGINPUT -> {
+                    val idx = popInt().toInt()
+                    if (idx !in tx.outputs.indices) error("OP_OUTPUTAUTHORIZINGINPUT index $idx out of range")
+                    val authIdx = tx.outputs[idx].covenant?.authorizingInput?.toLong() ?: -1L
+                    diag.lastIntrospectionKind = "COV"
+                    pushInt(authIdx)
                 }
                 else -> error("Unsupported opcode 0x${op.toString(16)} at pc=${pc - 1}")
             }

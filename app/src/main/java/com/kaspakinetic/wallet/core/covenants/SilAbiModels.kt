@@ -91,6 +91,8 @@ object KaspaOpcodes {
     const val OP_TXINPUTDAASCORE: Int = 0xC0
     const val OP_TXOUTPUTAMOUNT: Int = 0xC2
     const val OP_TXOUTPUTSPK: Int = 0xC3
+    const val OP_AUTHOUTPUTCOUNT: Int = 0xCB
+    const val OP_AUTHOUTPUTIDX: Int = 0xCC
     const val OP_NUM2BIN: Int = 0xCD
     const val OP_BIN2NUM: Int = 0xCE
     const val OP_INPUTCOVENANTID: Int = 0xCF
@@ -99,6 +101,7 @@ object KaspaOpcodes {
     const val OP_COVOUTPUTCOUNT: Int = 0xD2
     const val OP_COVOUTPUTIDX: Int = 0xD3
     const val OP_OUTPUTCOVENANTID: Int = 0xD5
+    const val OP_OUTPUTAUTHORIZINGINPUT: Int = 0xD6
 }
 
 /**
@@ -254,7 +257,10 @@ class KaspaScriptBuilder {
 // ============================================================================
 
 const val SIL_ABI_SCHEMA_VERSION: Int = 1
-const val SIL_COMPILER_VERSION: String = "silverscript-kinetic-0.1.0"
+const val SIL_COMPILER_VERSION_V1: String = "silverscript-kinetic-0.1.0"
+const val SIL_COMPILER_VERSION: String = "silverscript-kinetic-0.2.0"
+const val COVENANT_TEMPLATE_VERSION_V1: Int = 1
+const val COVENANT_TEMPLATE_VERSION_V2: Int = 2
 
 @Serializable
 data class SilAbiArtifact(

@@ -202,10 +202,14 @@ object KaspaCrypto {
     fun taggedHash(tag: String, msg: ByteArray): ByteArray {
         val tagHash = sha256(tag.toByteArray(Charsets.UTF_8))
         val combined = ByteArray(tagHash.size * 2 + msg.size)
-        tagHash.copyInto(combined, 0)
-        tagHash.copyInto(combined, tagHash.size)
-        msg.copyInto(combined, tagHash.size * 2)
-        return sha256(combined)
+        return try {
+            tagHash.copyInto(combined, 0)
+            tagHash.copyInto(combined, tagHash.size)
+            msg.copyInto(combined, tagHash.size * 2)
+            sha256(combined)
+        } finally {
+            combined.fill(0)
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -238,10 +242,14 @@ object KaspaCrypto {
     fun bigIntTo32Bytes(value: BigInteger): ByteArray {
         val raw = value.toByteArray()
         val out = ByteArray(32)
-        val srcStart = if (raw.size > 32) raw.size - 32 else 0
-        val len = minOf(raw.size, 32)
-        System.arraycopy(raw, srcStart, out, 32 - len, len)
-        return out
+        try {
+            val srcStart = if (raw.size > 32) raw.size - 32 else 0
+            val len = minOf(raw.size, 32)
+            System.arraycopy(raw, srcStart, out, 32 - len, len)
+            return out
+        } finally {
+            raw.fill(0)
+        }
     }
 
     fun bytesToUnsignedBigInt(bytes: ByteArray): BigInteger = BigInteger(1, bytes)
@@ -350,34 +358,47 @@ object KaspaCrypto {
 
         val tHash = taggedHash("BIP0340/aux", auxRand32)
         val dBytes = bigIntTo32Bytes(d)
-        val tBytes = ByteArray(32) { i -> (dBytes[i].toInt() xor tHash[i].toInt()).toByte() }
-
+        val tBytes = ByteArray(32)
         val nonceInput = ByteArray(96)
-        tBytes.copyInto(nonceInput, 0)
-        pXBytes.copyInto(nonceInput, 32)
-        msgHash32.copyInto(nonceInput, 64)
-        val k0 = bytesToUnsignedBigInt(taggedHash("BIP0340/nonce", nonceInput)).mod(N)
-        require(k0 != BigInteger.ZERO) { "BIP-340 nonce k0 == 0" }
-
-        val rPoint = G.multiply(k0).normalize()
-        val k = if (rPoint.affineYCoord.toBigInteger().testBit(0)) N.subtract(k0) else k0
-        val rXBytes = bigIntTo32Bytes(rPoint.affineXCoord.toBigInteger())
-
+        var nonceDigest: ByteArray? = null
         val challengeInput = ByteArray(96)
-        rXBytes.copyInto(challengeInput, 0)
-        pXBytes.copyInto(challengeInput, 32)
-        msgHash32.copyInto(challengeInput, 64)
-        val e = bytesToUnsignedBigInt(taggedHash("BIP0340/challenge", challengeInput)).mod(N)
+        try {
+            for (i in 0 until 32) {
+                tBytes[i] = (dBytes[i].toInt() xor tHash[i].toInt()).toByte()
+            }
+            tBytes.copyInto(nonceInput, 0)
+            pXBytes.copyInto(nonceInput, 32)
+            msgHash32.copyInto(nonceInput, 64)
+            nonceDigest = taggedHash("BIP0340/nonce", nonceInput)
+            val k0 = bytesToUnsignedBigInt(nonceDigest).mod(N)
+            require(k0 != BigInteger.ZERO) { "BIP-340 nonce k0 == 0" }
 
-        val s = k.add(e.multiply(d)).mod(N)
-        val sBytes = bigIntTo32Bytes(s)
-        dBytes.fill(0)
-        tBytes.fill(0)
-        nonceInput.fill(0)
+            val rPoint = G.multiply(k0).normalize()
+            val k = if (rPoint.affineYCoord.toBigInteger().testBit(0)) N.subtract(k0) else k0
+            val rXBytes = bigIntTo32Bytes(rPoint.affineXCoord.toBigInteger())
 
-        return ByteArray(64).apply {
-            rXBytes.copyInto(this, 0)
-            sBytes.copyInto(this, 32)
+            rXBytes.copyInto(challengeInput, 0)
+            pXBytes.copyInto(challengeInput, 32)
+            msgHash32.copyInto(challengeInput, 64)
+            val e = bytesToUnsignedBigInt(taggedHash("BIP0340/challenge", challengeInput)).mod(N)
+
+            val s = k.add(e.multiply(d)).mod(N)
+            val sBytes = bigIntTo32Bytes(s)
+            return try {
+                ByteArray(64).apply {
+                    rXBytes.copyInto(this, 0)
+                    sBytes.copyInto(this, 32)
+                }
+            } finally {
+                sBytes.fill(0)
+            }
+        } finally {
+            tHash.fill(0)
+            dBytes.fill(0)
+            tBytes.fill(0)
+            nonceInput.fill(0)
+            nonceDigest?.fill(0)
+            challengeInput.fill(0)
         }
     }
 
@@ -488,46 +509,62 @@ object KaspaCrypto {
                 }
             }
 
-            val i = hmacSha512(chainCode, data)
-            data.fill(0)
-            val il = i.copyOfRange(0, 32)
-            val ir = i.copyOfRange(32, 64)
-            i.fill(0)
-
-            val ilInt = bytesToUnsignedBigInt(il)
-            if (ilInt == BigInteger.ZERO || ilInt >= N) {
-                il.fill(0)
-                return deriveChild(index + 1)
+            val i = try {
+                hmacSha512(chainCode, data)
+            } finally {
+                data.fill(0)
+            }
+            val il = ByteArray(32)
+            val ir = ByteArray(32)
+            try {
+                i.copyInto(il, 0, 0, 32)
+                i.copyInto(ir, 0, 32, 64)
+            } finally {
+                i.fill(0)
             }
 
-            return if (!isNeutered) {
-                val kPar = bytesToUnsignedBigInt(privateKeyBytes!!)
-                val ki = ilInt.add(kPar).mod(N)
+            try {
+                val ilInt = bytesToUnsignedBigInt(il)
+                if (ilInt == BigInteger.ZERO || ilInt >= N) {
+                    ir.fill(0)
+                    return deriveChild(index + 1)
+                }
+
+                return if (!isNeutered) {
+                    val kPar = bytesToUnsignedBigInt(privateKeyBytes!!)
+                    val ki = ilInt.add(kPar).mod(N)
+                    if (ki == BigInteger.ZERO) {
+                        ir.fill(0)
+                        return deriveChild(index + 1)
+                    }
+                    HdNode(
+                        privateKeyBytes = bigIntTo32Bytes(ki),
+                        publicKeyBytes33 = null,
+                        chainCode = ir,
+                        depth = depth + 1,
+                        parentFingerprint = fingerprintInt(),
+                        childIndex = index.toInt(),
+                        isKdxLegacy = isKdxLegacy,
+                    )
+                } else {
+                    val parentPoint = CURVE.decodePoint(compressedPublicKey)
+                    val childPoint = parentPoint.add(G.multiply(ilInt)).normalize()
+                    if (childPoint.isInfinity) {
+                        ir.fill(0)
+                        return deriveChild(index + 1)
+                    }
+                    HdNode(
+                        privateKeyBytes = null,
+                        publicKeyBytes33 = childPoint.getEncoded(true),
+                        chainCode = ir,
+                        depth = depth + 1,
+                        parentFingerprint = fingerprintInt(),
+                        childIndex = index.toInt(),
+                        isKdxLegacy = isKdxLegacy,
+                    )
+                }
+            } finally {
                 il.fill(0)
-                if (ki == BigInteger.ZERO) return deriveChild(index + 1)
-                HdNode(
-                    privateKeyBytes = bigIntTo32Bytes(ki),
-                    publicKeyBytes33 = null,
-                    chainCode = ir,
-                    depth = depth + 1,
-                    parentFingerprint = fingerprintInt(),
-                    childIndex = index.toInt(),
-                    isKdxLegacy = isKdxLegacy,
-                )
-            } else {
-                val parentPoint = CURVE.decodePoint(compressedPublicKey)
-                val childPoint = parentPoint.add(G.multiply(ilInt)).normalize()
-                il.fill(0)
-                if (childPoint.isInfinity) return deriveChild(index + 1)
-                HdNode(
-                    privateKeyBytes = null,
-                    publicKeyBytes33 = childPoint.getEncoded(true),
-                    chainCode = ir,
-                    depth = depth + 1,
-                    parentFingerprint = fingerprintInt(),
-                    childIndex = index.toInt(),
-                    isKdxLegacy = isKdxLegacy,
-                )
             }
         }
 
@@ -576,10 +613,19 @@ object KaspaCrypto {
             fun fromSeed(seed: ByteArray, isKdxLegacy: Boolean = false): HdNode {
                 require(seed.size in 16..64) { "Invalid BIP-32 seed length" }
                 val i = hmacSha512("Bitcoin seed".toByteArray(Charsets.UTF_8), seed)
-                val il = i.copyOfRange(0, 32)
-                val ir = i.copyOfRange(32, 64)
-                i.fill(0)
-                require(isValidPrivateKey(il)) { "Invalid master key derived from seed" }
+                val il = ByteArray(32)
+                val ir = ByteArray(32)
+                try {
+                    i.copyInto(il, 0, 0, 32)
+                    i.copyInto(ir, 0, 32, 64)
+                } finally {
+                    i.fill(0)
+                }
+                if (!isValidPrivateKey(il)) {
+                    il.fill(0)
+                    ir.fill(0)
+                    throw IllegalArgumentException("Invalid master key derived from seed")
+                }
                 return HdNode(
                     privateKeyBytes = il,
                     publicKeyBytes33 = null,

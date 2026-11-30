@@ -76,6 +76,7 @@ import com.kaspakinetic.wallet.core.covenants.CovenantParams
 import com.kaspakinetic.wallet.core.covenants.CovenantStatus
 import com.kaspakinetic.wallet.core.covenants.CovenantTemplateId
 import com.kaspakinetic.wallet.core.covenants.KineticBackupEngine
+import com.kaspakinetic.wallet.core.covenants.LegacyV1ExitReconstructor
 import com.kaspakinetic.wallet.core.covenants.OnChainCovenantProof
 import com.kaspakinetic.wallet.core.covenants.TimeLockStage
 import com.kaspakinetic.wallet.core.covenants.TrackedCovenant
@@ -252,11 +253,31 @@ fun CreateCovenantScreen(
 
     val effectiveBaseDaa = virtualDaa.takeIf { it > 0L } ?: 100_000_000L
 
+    val ownWalletAddresses = remember(walletState.receiveAddresses, walletState.changeAddresses, ownerAddr) {
+        buildSet {
+            walletState.receiveAddresses.forEach { add(it.address.trim().lowercase()) }
+            walletState.changeAddresses.forEach { add(it.address.trim().lowercase()) }
+            if (ownerAddr.isNotBlank()) add(ownerAddr.trim().lowercase())
+        }
+    }
+    fun isOwnWalletAddress(rawAddr: String): Boolean {
+        val clean = rawAddr.trim()
+        if (clean.isEmpty()) return false
+        if (clean.lowercase() in ownWalletAddresses) return true
+        val dec = com.kaspakinetic.wallet.core.crypto.KaspaAddress.decode(clean) ?: return false
+        return dec.payload.size == 32 &&
+            com.kaspakinetic.wallet.core.crypto.KaspaCrypto.bytesToHex(dec.payload)
+                .equals(ownerPubKeyHex, ignoreCase = true)
+    }
+    val ownAddressSeparationWarning =
+        "Using your own address is not recommended — use an independent wallet/seed for real protection."
+
     val hasRequiredAddresses = when (templateId) {
         CovenantTemplateId.CLAWBACK_VAULT -> recoveryAddress.isNotBlank()
         CovenantTemplateId.DEAD_MANS_SWITCH -> heirAddress.isNotBlank()
         CovenantTemplateId.COLD_WHITELIST -> listOf(coldAddr1, coldAddr2, coldAddr3).any { it.isNotBlank() }
-        CovenantTemplateId.RECURRING_ALLOWANCE -> recipientAddress.isNotBlank()
+        CovenantTemplateId.RECURRING_ALLOWANCE -> recipientAddress.isNotBlank() &&
+            kasToSompiOrZero(allowanceKas) >= CovenantCompiler.MIN_RECURRING_ALLOWANCE_SOMPI
         else -> true
     }
 
@@ -331,7 +352,7 @@ fun CreateCovenantScreen(
                 ownerAddress = ownerAddr,
                 vaultSaltHex = vaultSaltHex,
                 recipientAddress = recipientAddress.trim().ifBlank { ownerAddr },
-                allowanceSompi = kasToSompiOrZero(allowanceKas).coerceAtLeast(DUST_LIMIT_SOMPI),
+                allowanceSompi = kasToSompiOrZero(allowanceKas).coerceAtLeast(CovenantCompiler.MIN_RECURRING_ALLOWANCE_SOMPI),
                 nextDueTimeMs = allowanceFirstDueMs,
                 intervalMs = allowanceIntervalMs,
             )
@@ -643,6 +664,12 @@ fun CreateCovenantScreen(
                                                 onDaaChanged = { daa, _ -> dailyWindowDaa = daa },
                                                 allowDateTimePicker = false,
                                             )
+                                            Spacer(Modifier.height(6.dp))
+                                            Text(
+                                                text = "Spend limit resets on a rolling window after this period passes without spends or top-ups.",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = glassSecondaryContentColor(),
+                                            )
                                             Spacer(Modifier.height(14.dp))
                                             CovenantTimestampPicker(
                                                 questionTitle = s.covFullWithdrawQuestion,
@@ -670,6 +697,13 @@ fun CreateCovenantScreen(
                                                 onScanQr = { onRequestQrScan { recoveryAddress = extractScannedKaspaAddress(it) } },
                                                 isTestnet = activeNet.isTestnet,
                                             )
+                                            if (isOwnWalletAddress(recoveryAddress)) {
+                                                Spacer(Modifier.height(8.dp))
+                                                Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    Icon(Icons.Default.WarningAmber, contentDescription = null, tint = Color(0xFFF39C12), modifier = Modifier.size(18.dp))
+                                                    Text(text = ownAddressSeparationWarning, style = MaterialTheme.typography.bodySmall, color = Color(0xFFF39C12))
+                                                }
+                                            }
                                             Spacer(Modifier.height(14.dp))
                                             CovenantDurationPicker(
                                                 questionTitle = s.covUnvaultDelayQuestion,
@@ -693,6 +727,13 @@ fun CreateCovenantScreen(
                                                 onScanQr = { onRequestQrScan { heirAddress = extractScannedKaspaAddress(it) } },
                                                 isTestnet = activeNet.isTestnet,
                                             )
+                                            if (isOwnWalletAddress(heirAddress)) {
+                                                Spacer(Modifier.height(8.dp))
+                                                Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    Icon(Icons.Default.WarningAmber, contentDescription = null, tint = Color(0xFFF39C12), modifier = Modifier.size(18.dp))
+                                                    Text(text = ownAddressSeparationWarning, style = MaterialTheme.typography.bodySmall, color = Color(0xFFF39C12))
+                                                }
+                                            }
                                             Spacer(Modifier.height(14.dp))
                                             CovenantTimestampPicker(
                                                 questionTitle = s.covInactivityQuestion,
@@ -746,6 +787,13 @@ fun CreateCovenantScreen(
                                                 onScanQr = { onRequestQrScan { coldAddr3 = extractScannedKaspaAddress(it) } },
                                                 isTestnet = activeNet.isTestnet,
                                             )
+                                            if (listOf(coldAddr1, coldAddr2, coldAddr3).any { isOwnWalletAddress(it) }) {
+                                                Spacer(Modifier.height(8.dp))
+                                                Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    Icon(Icons.Default.WarningAmber, contentDescription = null, tint = Color(0xFFF39C12), modifier = Modifier.size(18.dp))
+                                                    Text(text = ownAddressSeparationWarning, style = MaterialTheme.typography.bodySmall, color = Color(0xFFF39C12))
+                                                }
+                                            }
                                         }
 
                                         CovenantTemplateId.HODL_TIMELOCK -> {
@@ -815,6 +863,12 @@ fun CreateCovenantScreen(
                                                 allowDateTimePicker = true,
                                                 basePastMedianTimeMs = liveBasePmtMs,
                                             )
+                                            Spacer(Modifier.height(8.dp))
+                                            Text(
+                                                text = "Use the in-app Top Up action to add funds toward your goal. External deposits sent straight to the vault address do not count toward the bound goal balance (and can be rescued after the fallback unlock).",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = glassSecondaryContentColor(),
+                                            )
                                         }
 
                                         CovenantTemplateId.RECURRING_ALLOWANCE -> {
@@ -859,10 +913,19 @@ fun CreateCovenantScreen(
                                             )
                                             Spacer(Modifier.height(10.dp))
                                             Text(
-                                                text = s.covSubscriptionShareHint,
+                                                text = "${s.covSubscriptionShareHint} Minimum payout: 0.02 $unit. Catch-up schedule: missed cycles can be claimed sequentially one interval at a time.",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = glassSecondaryContentColor(),
                                             )
+                                            if (allowanceKas.isNotBlank() && kasToSompiOrZero(allowanceKas) < CovenantCompiler.MIN_RECURRING_ALLOWANCE_SOMPI) {
+                                                Spacer(Modifier.height(6.dp))
+                                                Text(
+                                                    text = "Allowance per cycle must be at least 0.02 $unit.",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.error,
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -1531,6 +1594,34 @@ fun CovenantDetailScreen(
                         }
                     }
 
+                    // Legacy v1.0.0 Exit-Only Warning Banner
+                    if (covenant.isLegacyV1 && !isSettled) {
+                        FluidGlassCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            backdrop = effectiveAmbient,
+                            useBackdropCapture = true,
+                            contentPadding = PaddingValues(14.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.WarningAmber,
+                                    contentDescription = null,
+                                    tint = Color(0xFFF39C12),
+                                    modifier = Modifier.size(19.dp),
+                                )
+                                Text(
+                                    text = LegacyV1ExitReconstructor.LEGACY_V1_BANNER_MESSAGE,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFFF39C12),
+                                )
+                            }
+                        }
+                    }
+
                     // Stray External Unbound Deposit Alert + Rescue Action
                     if (covenant.strayUnboundBalanceSompi > 0L && !isWatchOnly) {
                         val strayText = "${KasFormat.formatKasSummary(covenant.strayUnboundBalanceSompi)} $unit"
@@ -1697,11 +1788,18 @@ fun CovenantDetailScreen(
                                         fontWeight = FontWeight.SemiBold,
                                         color = if (dailyWindow.isInCooldown) Color(0xFFF39C12) else accentInk,
                                     )
+                                    if (!covenant.isLegacyV1) {
+                                        Text(
+                                            text = "Rolling window: resets after a full window with no spends or top-ups.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = glassSecondaryContentColor(),
+                                        )
+                                    }
                                 }
                                 Spacer(Modifier.height(10.dp))
                             }
 
-                            if (covenant.templateId in setOf(CovenantTemplateId.DAILY_SPEND_LIMIT, CovenantTemplateId.COLD_WHITELIST)) {
+                            if (!covenant.isLegacyV1 && covenant.templateId in setOf(CovenantTemplateId.DAILY_SPEND_LIMIT, CovenantTemplateId.COLD_WHITELIST)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1761,14 +1859,16 @@ fun CovenantDetailScreen(
                                 when (covenant.templateId) {
                                     CovenantTemplateId.CLAWBACK_VAULT -> {
                                         if (covenant.params.vaultStage == 0) {
-                                            FluidGlassButton(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                accent = true,
-                                                enabled = !isWatchOnly && !isBusy,
-                                                useBackdropCapture = false,
-                                                lockParentGestures = true,
-                                                onClick = { runEntry("initiateUnvault") },
-                                            ) { MarqueeText(busyLabel ?: s.covActionInitiateUnvault, fontWeight = FontWeight.Bold) }
+                                            if (!covenant.isLegacyV1) {
+                                                FluidGlassButton(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    accent = true,
+                                                    enabled = !isWatchOnly && !isBusy,
+                                                    useBackdropCapture = false,
+                                                    lockParentGestures = true,
+                                                    onClick = { runEntry("initiateUnvault") },
+                                                ) { MarqueeText(busyLabel ?: s.covActionInitiateUnvault, fontWeight = FontWeight.Bold) }
+                                            }
                                         } else {
                                             val unvaultEval = chainTimeAnchor.evaluateRelativeDaaLock(
                                                 utxoBlockDaaScore = covenant.liveUtxoBlockDaaScore,
@@ -1827,7 +1927,7 @@ fun CovenantDetailScreen(
                                         )
                                         val heirReady = !heirSyncing && eval.stage == TimeLockStage.READY
                                         val heirFinalizing = !heirSyncing && eval.stage == TimeLockStage.FINALIZING
-                                        if (!covenant.isSharedPassImport) {
+                                        if (!covenant.isSharedPassImport && !covenant.isLegacyV1) {
                                             FluidGlassButton(
                                                 modifier = Modifier.fillMaxWidth(),
                                                 accent = true,
@@ -1901,14 +2001,16 @@ fun CovenantDetailScreen(
                                             )
                                             else -> s.covActionSpendLimit
                                         }
-                                        FluidGlassButton(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            accent = !spendInCooldown,
-                                            enabled = !isWatchOnly && !isBusy && !spendInCooldown,
-                                            useBackdropCapture = false,
-                                            lockParentGestures = true,
-                                            onClick = { runEntry("spendWithinLimit", spendAmt = kasToSompi(actionAmountKas)) },
-                                        ) { MarqueeText(spendBtnLabel, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold) }
+                                        if (!covenant.isLegacyV1) {
+                                            FluidGlassButton(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                accent = !spendInCooldown,
+                                                enabled = !isWatchOnly && !isBusy && !spendInCooldown,
+                                                useBackdropCapture = false,
+                                                lockParentGestures = true,
+                                                onClick = { runEntry("spendWithinLimit", spendAmt = kasToSompi(actionAmountKas)) },
+                                            ) { MarqueeText(spendBtnLabel, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold) }
+                                        }
                                         FluidGlassButton(
                                             modifier = Modifier.fillMaxWidth(),
                                             enabled = !isWatchOnly && !isBusy && bypassReady,
@@ -1959,7 +2061,12 @@ fun CovenantDetailScreen(
                                                 if (!CovenantCompiler.isDestinationWhitelisted(covenant, dest)) {
                                                     actionError = s.covWhitelistNotApprovedError
                                                 } else {
-                                                    val parsed = kasToSompi(actionAmountKas).takeIf { it >= DUST_LIMIT_SOMPI }
+                                                    // Legacy v1 ColdWhitelist allows full single-output sweep only (no partial loop)
+                                                    val parsed = if (covenant.isLegacyV1) {
+                                                        null
+                                                    } else {
+                                                        kasToSompi(actionAmountKas).takeIf { it >= DUST_LIMIT_SOMPI }
+                                                    }
                                                     runEntry("spend", spendAmt = parsed)
                                                 }
                                             },
@@ -2059,27 +2166,31 @@ fun CovenantDetailScreen(
                                         val subFinalizing = isKeylessSub && subEval?.stage == TimeLockStage.FINALIZING
                                         val amtStr = if (hideBalances) s.maskedAmount else KasFormat.formatKasSummary(covenant.params.allowanceSompi)
 
-                                        FluidGlassButton(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            accent = true,
-                                            enabled = (!isWatchOnly || isKeylessSub) && !isBusy && cycleReady,
-                                            useBackdropCapture = false,
-                                            lockParentGestures = true,
-                                            onClick = { runEntry("withdraw", isKeyless = isKeylessSub) },
-                                        ) {
-                                            val lbl = busyLabel ?: when {
-                                                cycleReady -> safeFormatLocalized(s.covSharedClaimAmountFmt, amtStr, unit)
-                                                subFinalizing -> s.covFinalizingOnL1
-                                                isKeylessSub -> safeFormatLocalized(
-                                                    s.covQuickUnlocksInFmt,
-                                                    formatDurationMsShort((subEval?.extrapolatedRemainingMs ?: 0L).coerceAtLeast(1_000L), s.covStatusReady),
-                                                )
-                                                else -> safeFormatLocalized(
-                                                    s.covQuickUnlocksInFmt,
-                                                    formatDurationMsShort(legacyRemMs.coerceAtLeast(1_000L), s.covStatusReady),
-                                                )
+                                        val canLegacyTerminalWithdraw = !covenant.isLegacyV1 ||
+                                            covenant.liveBalanceSompi <= covenant.params.allowanceSompi + CovenantCompiler.MAX_KEYLESS_FEE_SOMPI
+                                        if (canLegacyTerminalWithdraw) {
+                                            FluidGlassButton(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                accent = true,
+                                                enabled = (!isWatchOnly || isKeylessSub) && !isBusy && cycleReady,
+                                                useBackdropCapture = false,
+                                                lockParentGestures = true,
+                                                onClick = { runEntry("withdraw", isKeyless = isKeylessSub) },
+                                            ) {
+                                                val lbl = busyLabel ?: when {
+                                                    cycleReady -> safeFormatLocalized(s.covSharedClaimAmountFmt, amtStr, unit)
+                                                    subFinalizing -> s.covFinalizingOnL1
+                                                    isKeylessSub -> safeFormatLocalized(
+                                                        s.covQuickUnlocksInFmt,
+                                                        formatDurationMsShort((subEval?.extrapolatedRemainingMs ?: 0L).coerceAtLeast(1_000L), s.covStatusReady),
+                                                    )
+                                                    else -> safeFormatLocalized(
+                                                        s.covQuickUnlocksInFmt,
+                                                        formatDurationMsShort(legacyRemMs.coerceAtLeast(1_000L), s.covStatusReady),
+                                                    )
+                                                }
+                                                MarqueeText(lbl, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
                                             }
-                                            MarqueeText(lbl, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
                                         }
 
                                         if (!covenant.isSharedPassImport) {
@@ -2094,8 +2205,10 @@ fun CovenantDetailScreen(
                                     }
                                 }
 
-                                // Universal In-App Top Up Button for owned vaults
+                                // Universal In-App Top Up Button for owned v2 vaults (blocked on legacy v1 and ClawbackVault Stage 1)
                                 val hasTopUpEntry = !covenant.isSharedPassImport &&
+                                    !covenant.isLegacyV1 &&
+                                    !(covenant.templateId == CovenantTemplateId.CLAWBACK_VAULT && covenant.params.vaultStage != 0) &&
                                     covenant.abiArtifact.contracts[covenant.templateId.contractName]
                                         ?.entries?.containsKey("topUp") == true
                                 if (hasTopUpEntry) {
@@ -2116,7 +2229,11 @@ fun CovenantDetailScreen(
                                         MarqueeText(s.covTopUpButton, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
                                     }
                                     Text(
-                                        text = s.covTopUpNote,
+                                        text = if (covenant.templateId == CovenantTemplateId.DEAD_MANS_SWITCH) {
+                                            "${s.covTopUpNote} Topping up also resets the inactivity timer."
+                                        } else {
+                                            s.covTopUpNote
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = glassSecondaryContentColor(),
                                     )

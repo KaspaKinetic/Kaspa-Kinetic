@@ -24,15 +24,212 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 
 /**
+ * Pure, testable persistent escalating PIN lockout state machine (HW-02).
+ * Survives activity rotations and process restarts via synchronous `SharedPreferences.commit()`.
+ */
+interface PinLockoutStore {
+    fun getFailedAttempts(): Int
+    fun getLockoutUntilMs(): Long
+    fun saveState(failedAttempts: Int, lockoutUntilMs: Long): Boolean
+}
+
+class InMemoryPinLockoutStore : PinLockoutStore {
+    @Volatile private var fails: Int = 0
+    @Volatile private var untilMs: Long = 0L
+    override fun getFailedAttempts(): Int = fails
+    override fun getLockoutUntilMs(): Long = untilMs
+    override fun saveState(failedAttempts: Int, lockoutUntilMs: Long): Boolean {
+        fails = failedAttempts
+        untilMs = lockoutUntilMs
+        return true
+    }
+}
+
+class PinLockoutController(
+    private val store: PinLockoutStore,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+    @Synchronized
+    fun remainingLockoutMs(nowMs: Long = clockMs()): Long {
+        val until = store.getLockoutUntilMs()
+        return if (until > nowMs) until - nowMs else 0L
+    }
+
+    @Synchronized
+    fun failedAttempts(): Int = store.getFailedAttempts()
+
+    @Synchronized
+    fun isLockedOut(nowMs: Long = clockMs()): Boolean = remainingLockoutMs(nowMs) > 0L
+
+    @Synchronized
+    fun recordFailure(nowMs: Long = clockMs()): Long {
+        val nextCount = (store.getFailedAttempts() + 1).coerceAtMost(100)
+        val penaltyMs = penaltyDurationMsForFailures(nextCount)
+        val nextUntil = if (penaltyMs > 0L) nowMs + penaltyMs else 0L
+        check(store.saveState(nextCount, nextUntil)) {
+            "Failed to persist PIN lockout state"
+        }
+        return penaltyMs
+    }
+
+    @Synchronized
+    fun recordSuccess() {
+        check(store.saveState(0, 0L)) {
+            "Failed to clear PIN lockout state"
+        }
+    }
+
+    companion object {
+        fun penaltyDurationMsForFailures(consecutiveFailures: Int): Long = when {
+            consecutiveFailures < 5 -> 0L
+            consecutiveFailures == 5 -> 30_000L // 30s
+            consecutiveFailures == 6 -> 120_000L // 2m
+            consecutiveFailures == 7 -> 300_000L // 5m
+            consecutiveFailures == 8 -> 900_000L // 15m
+            else -> 1_800_000L // 30m
+        }
+    }
+}
+
+/**
+ * Pure fail-closed authentication policy evaluator (HW-01).
+ * If biometrics are enabled without a PIN fallback and biometric hardware is unavailable,
+ * this MUST fail closed instead of silently authorizing the sensitive operation.
+ */
+enum class AuthPolicyDecision {
+    REQUIRE_PIN,
+    REQUIRE_BIOMETRIC,
+    FAIL_CLOSED_BIOMETRIC_UNAVAILABLE,
+    ALLOW_UNPROTECTED,
+}
+
+object AuthPolicyEvaluator {
+    fun evaluate(
+        hasPin: Boolean,
+        biometricsEnabled: Boolean,
+        biometricAvailable: Boolean,
+    ): AuthPolicyDecision = when {
+        hasPin -> AuthPolicyDecision.REQUIRE_PIN
+        biometricsEnabled && biometricAvailable -> AuthPolicyDecision.REQUIRE_BIOMETRIC
+        biometricsEnabled -> AuthPolicyDecision.FAIL_CLOSED_BIOMETRIC_UNAVAILABLE
+        else -> AuthPolicyDecision.ALLOW_UNPROTECTED
+    }
+}
+
+/**
+ * Short-lived single-use authorization token store scoped strictly to `(walletId, scopeKey, sessionEpoch)`
+ * for sensitive signing & seed-reveal operations (HW-01). Cleared on wallet switch, lock, or backgrounding.
+ */
+class ScopedAuthGrantManager(
+    private val ttlMs: Long = DEFAULT_TTL_MS,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private data class Grant(
+        val token: String,
+        val walletId: String,
+        val scopeKey: String,
+        val sessionEpoch: Long,
+        val expiresAtMs: Long,
+    )
+
+    private val random = SecureRandom()
+    private val grants = LinkedHashMap<String, Grant>()
+
+    @Synchronized
+    fun grant(walletId: String, scopeKey: String, sessionEpoch: Long): String {
+        val now = clockMs()
+        pruneExpiredLocked(now)
+        val bytes = ByteArray(24).also { random.nextBytes(it) }
+        val token = bytes.joinToString("") { "%02x".format(it) }
+        bytes.fill(0)
+        grants[token] = Grant(
+            token = token,
+            walletId = walletId,
+            scopeKey = scopeKey,
+            sessionEpoch = sessionEpoch,
+            expiresAtMs = now + ttlMs,
+        )
+        return token
+    }
+
+    /**
+     * Atomically consumes a valid single-use authorization grant.
+     * Accepts either an explicit [token] matching `(walletId, scopeKey, sessionEpoch)` OR, when
+     * [token] is null, the most recent unexpired grant issued for `(walletId, scopeKey, sessionEpoch)`
+     * or `(walletId, SCOPE_INTERACTIVE_AUTH, sessionEpoch)`.
+     */
+    @Synchronized
+    fun consume(
+        walletId: String,
+        scopeKey: String,
+        sessionEpoch: Long,
+        token: String? = null,
+    ): Boolean {
+        val now = clockMs()
+        pruneExpiredLocked(now)
+        if (!token.isNullOrBlank()) {
+            val g = grants[token] ?: return false
+            val scopeMatches = g.scopeKey == scopeKey || g.scopeKey == SCOPE_INTERACTIVE_AUTH
+            if (g.walletId == walletId && g.sessionEpoch == sessionEpoch && scopeMatches && now <= g.expiresAtMs) {
+                grants.remove(token)
+                return true
+            }
+            return false
+        }
+        val matchedKey = grants.entries.lastOrNull { (_, g) ->
+            g.walletId == walletId &&
+                g.sessionEpoch == sessionEpoch &&
+                now <= g.expiresAtMs &&
+                (g.scopeKey == scopeKey || g.scopeKey == SCOPE_INTERACTIVE_AUTH)
+        }?.key ?: return false
+        grants.remove(matchedKey)
+        return true
+    }
+
+    @Synchronized
+    fun revokeAll() {
+        grants.clear()
+    }
+
+    private fun pruneExpiredLocked(nowMs: Long) {
+        val it = grants.entries.iterator()
+        while (it.hasNext()) {
+            if (it.next().value.expiresAtMs < nowMs) it.remove()
+        }
+    }
+
+    companion object {
+        const val DEFAULT_TTL_MS: Long = 20_000L
+        const val SCOPE_INTERACTIVE_AUTH: String = "__interactive_auth__"
+        const val SCOPE_REVEAL_SEED: String = "reveal_seed"
+    }
+}
+
+/**
  * Hardware-backed Android Keystore / StrongBox AES-256-GCM vault for Kaspa seed material,
- * off-main-thread 6-digit PIN PBKDF2 hashing/verification, optional wallet password,
- * and BiometricPrompt integration.
+ * off-main-thread 6-digit PIN PBKDF2 hashing/verification with persistent escalating lockout,
+ * optional wallet password, and BiometricPrompt integration.
+ *
+ * Note: Existing Keystore master wrapping key (`kaspa_kinetic_master_wrap_v1`) intentionally
+ * preserves `setUserAuthenticationRequired(false)` in v1.0.1 to avoid locking out existing
+ * installs; user-authenticated Keystore key migration is planned for v1.1.0.
  */
 class SecureVault(context: Context) {
     private val appContext = context.applicationContext
     private val prefs: SharedPreferences =
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val random = SecureRandom()
+    private val pinLockout = PinLockoutController(
+        store = object : PinLockoutStore {
+            override fun getFailedAttempts(): Int = prefs.getInt(KEY_PIN_FAIL_COUNT, 0)
+            override fun getLockoutUntilMs(): Long = prefs.getLong(KEY_PIN_LOCKOUT_UNTIL_MS, 0L)
+            override fun saveState(failedAttempts: Int, lockoutUntilMs: Long): Boolean =
+                prefs.edit()
+                    .putInt(KEY_PIN_FAIL_COUNT, failedAttempts)
+                    .putLong(KEY_PIN_LOCKOUT_UNTIL_MS, lockoutUntilMs)
+                    .commit()
+        },
+    )
 
     data class DecryptedSecret(
         val mnemonic: String,
@@ -156,15 +353,22 @@ class SecureVault(context: Context) {
     fun hasPin(): Boolean =
         prefs.contains(KEY_PIN_SALT) && prefs.contains(KEY_PIN_HASH)
 
+    fun remainingPinLockoutMs(): Long = pinLockout.remainingLockoutMs()
+
+    fun failedPinAttempts(): Int = pinLockout.failedAttempts()
+
     suspend fun setPin(pin: String) = withContext(Dispatchers.Default) {
         require(pin.length == 6 && pin.all { it.isDigit() }) { "PIN must be exactly 6 digits" }
         val salt = ByteArray(16).also { random.nextBytes(it) }
         val digest = pbkdf2Hash(pin.toCharArray(), salt, PIN_ITERATIONS)
         try {
-            prefs.edit()
+            val committed = prefs.edit()
                 .putString(KEY_PIN_SALT, Base64.encodeToString(salt, Base64.NO_WRAP))
                 .putString(KEY_PIN_HASH, Base64.encodeToString(digest, Base64.NO_WRAP))
+                .putInt(KEY_PIN_FAIL_COUNT, 0)
+                .putLong(KEY_PIN_LOCKOUT_UNTIL_MS, 0L)
                 .commit()
+            check(committed) { "Failed to persist security PIN" }
         } finally {
             salt.fill(0)
             digest.fill(0)
@@ -172,25 +376,37 @@ class SecureVault(context: Context) {
     }
 
     suspend fun verifyPin(pin: String): Boolean = withContext(Dispatchers.Default) {
+        if (pinLockout.isLockedOut()) {
+            return@withContext false
+        }
         val saltB64 = prefs.getString(KEY_PIN_SALT, null) ?: return@withContext false
         val hashB64 = prefs.getString(KEY_PIN_HASH, null) ?: return@withContext false
         val salt = Base64.decode(saltB64, Base64.NO_WRAP)
         val expected = Base64.decode(hashB64, Base64.NO_WRAP)
         val computed = pbkdf2Hash(pin.toCharArray(), salt, PIN_ITERATIONS)
-        try {
+        val matched = try {
             MessageDigest.isEqual(expected, computed)
         } finally {
             salt.fill(0)
             expected.fill(0)
             computed.fill(0)
         }
+        if (matched) {
+            pinLockout.recordSuccess()
+        } else {
+            pinLockout.recordFailure()
+        }
+        matched
     }
 
     suspend fun removePin() = withContext(Dispatchers.IO) {
-        prefs.edit()
+        val committed = prefs.edit()
             .remove(KEY_PIN_SALT)
             .remove(KEY_PIN_HASH)
+            .remove(KEY_PIN_FAIL_COUNT)
+            .remove(KEY_PIN_LOCKOUT_UNTIL_MS)
             .commit()
+        check(committed) { "Failed to clear security PIN" }
     }
 
     // -------------------------------------------------------------------------
@@ -292,6 +508,8 @@ class SecureVault(context: Context) {
         private const val AES_GCM = "AES/GCM/NoPadding"
         private const val KEY_PIN_SALT = "pin_salt_v1"
         private const val KEY_PIN_HASH = "pin_hash_v1"
+        private const val KEY_PIN_FAIL_COUNT = "pin_fail_count_v1"
+        private const val KEY_PIN_LOCKOUT_UNTIL_MS = "pin_lockout_until_ms_v1"
         private const val KEY_PW_SALT = "pw_salt_v1"
         private const val KEY_PW_HASH = "pw_hash_v1"
         private const val PIN_ITERATIONS = 100_000

@@ -1064,9 +1064,9 @@ class KaspaCoreUnitTest {
         assertTrue(tlsHosts.contains("toccata.kaspium.io:443:true"))
         assertTrue(tlsHosts.contains("node.kaspium.io:443:true"))
 
-        // Default NodeConfig uses Automatic Scan; legacy useCustomNode = true migrates cleanly to CUSTOM
+        // Default NodeConfig uses TLS Only (HW-03); legacy useCustomNode = true migrates cleanly to CUSTOM
         assertEquals(
-            com.kaspakinetic.wallet.core.model.NodeConnectionMode.AUTOMATIC_SCAN,
+            com.kaspakinetic.wallet.core.model.NodeConnectionMode.TLS_ONLY,
             com.kaspakinetic.wallet.core.model.NodeConfig().effectiveConnectionMode,
         )
         assertEquals(
@@ -2044,20 +2044,36 @@ class KaspaCoreUnitTest {
         val altSpk = KaspaAddress.decode(altAddr)!!.toScriptPublicKey()
         val thirdSpk = KaspaAddress.decode(thirdAddr)!!.toScriptPublicKey()
 
-        // 1. Clawback Vault: initiateUnvault + instant alarmClawback
+        // 1. Clawback Vault: initiateUnvault (Stage 0 -> Stage 1) + reject Stage 0 loop + instant alarmClawback
+        val clawParams = com.kaspakinetic.wallet.core.covenants.CovenantParams(
+            ownerPubKeyHex = ownerPubHex, ownerAddress = ownerAddr,
+            alarmPubKeyHex = altPubHex, recoveryAddress = thirdAddr, unvaultDelayDaa = 1000L, vaultStage = 0,
+        )
         val (clawCov, clawUtxo) = makeTrackedAndUtxo(
             com.kaspakinetic.wallet.core.covenants.CovenantTemplateId.CLAWBACK_VAULT,
-            com.kaspakinetic.wallet.core.covenants.CovenantParams(
-                ownerPubKeyHex = ownerPubHex, ownerAddress = ownerAddr,
-                alarmPubKeyHex = altPubHex, recoveryAddress = thirdAddr, unvaultDelayDaa = 1000L, vaultStage = 0,
-            ),
+            clawParams,
+        )
+        val clawStage1Bundle = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.compile(
+            com.kaspakinetic.wallet.core.covenants.CovenantTemplateId.CLAWBACK_VAULT,
+            clawParams.copy(vaultStage = 1),
+            KaspaNetwork.TESTNET_10,
         )
         val clawUnvault = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.buildSignAndVerifySpendTxV1(
             clawCov, clawUtxo, "initiateUnvault",
-            outputs = listOf(KaspaMassAndTx.TxOutput(199_990_000L, 0, KaspaCrypto.hexToBytes(clawUtxo.scriptPublicKeyHex), clawUtxo.address, KaspaMassAndTx.CovenantBinding(0, dummyCovId))),
+            outputs = listOf(KaspaMassAndTx.TxOutput(199_990_000L, 0, clawStage1Bundle.p2shScriptPubKey, clawStage1Bundle.p2shAddress, KaspaMassAndTx.CovenantBinding(0, dummyCovId))),
             signerPrivateKeys = listOf(ownerPriv),
         )
         assertTrue(clawUnvault.vmResult!!.success)
+        assertTrue(
+            "v2 initiateUnvault MUST reject looping back to Stage 0",
+            runCatching {
+                com.kaspakinetic.wallet.core.covenants.CovenantCompiler.buildSignAndVerifySpendTxV1(
+                    clawCov, clawUtxo, "initiateUnvault",
+                    outputs = listOf(KaspaMassAndTx.TxOutput(199_990_000L, 0, KaspaCrypto.hexToBytes(clawUtxo.scriptPublicKeyHex), clawUtxo.address, KaspaMassAndTx.CovenantBinding(0, dummyCovId))),
+                    signerPrivateKeys = listOf(ownerPriv),
+                )
+            }.isFailure,
+        )
         val clawAlarm = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.buildSignAndVerifySpendTxV1(
             clawCov, clawUtxo, "alarmClawback",
             outputs = listOf(KaspaMassAndTx.TxOutput(199_990_000L, 0, thirdSpk, thirdAddr)),
@@ -2065,12 +2081,12 @@ class KaspaCoreUnitTest {
         )
         assertTrue(clawAlarm.vmResult!!.success)
 
-        // 2. Dead Man's Switch: checkIn + heirClaim (and early heirClaim rejection)
+        // 2. Dead Man's Switch: checkIn + keyless heirClaim (and early heirClaim rejection)
         val (dmsCov, dmsUtxo) = makeTrackedAndUtxo(
             com.kaspakinetic.wallet.core.covenants.CovenantTemplateId.DEAD_MANS_SWITCH,
             com.kaspakinetic.wallet.core.covenants.CovenantParams(
                 ownerPubKeyHex = ownerPubHex, ownerAddress = ownerAddr,
-                heirAddress = altAddr, heirPubKeyHex = altPubHex, inactivityDaa = 5000L,
+                heirAddress = altAddr, heirPubKeyHex = altPubHex, inactivityDaa = 5000L, keylessCsvHeir = true,
             ),
         )
         assertTrue(
@@ -2084,7 +2100,7 @@ class KaspaCoreUnitTest {
             com.kaspakinetic.wallet.core.covenants.CovenantCompiler.buildSignAndVerifySpendTxV1(
                 dmsCov, dmsUtxo, "heirClaim",
                 outputs = listOf(KaspaMassAndTx.TxOutput(199_990_000L, 0, altSpk, altAddr)),
-                sequence = 5000L, virtualDaaScore = 1_006_000L, signerPrivateKeys = listOf(altPriv),
+                sequence = 5000L, virtualDaaScore = 1_006_000L, signerPrivateKeys = emptyList(),
             ).vmResult!!.success,
         )
         assertTrue(
@@ -2092,25 +2108,46 @@ class KaspaCoreUnitTest {
                 com.kaspakinetic.wallet.core.covenants.CovenantCompiler.buildSignAndVerifySpendTxV1(
                     dmsCov, dmsUtxo, "heirClaim",
                     outputs = listOf(KaspaMassAndTx.TxOutput(199_990_000L, 0, altSpk, altAddr)),
-                    sequence = 5000L, virtualDaaScore = 1_001_000L, signerPrivateKeys = listOf(altPriv),
+                    sequence = 5000L, virtualDaaScore = 1_001_000L, signerPrivateKeys = emptyList(),
                 )
             }.isFailure,
         )
 
-        // 3. Daily Spend Limit: within cap PASS, over cap FAIL
+        // 3. Daily Spend Limit: within cap PASS (with mutated spent=40M successor), stale-state FAIL, over cap FAIL
+        val dailyParams = com.kaspakinetic.wallet.core.covenants.CovenantParams(
+            ownerPubKeyHex = ownerPubHex, ownerAddress = ownerAddr, dailyCapSompi = 50_000_000L,
+        )
         val (dailyCov, dailyUtxo) = makeTrackedAndUtxo(
             com.kaspakinetic.wallet.core.covenants.CovenantTemplateId.DAILY_SPEND_LIMIT,
-            com.kaspakinetic.wallet.core.covenants.CovenantParams(ownerPubKeyHex = ownerPubHex, ownerAddress = ownerAddr, dailyCapSompi = 50_000_000L),
+            dailyParams,
+        )
+        val dailyNextBundle = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.compile(
+            com.kaspakinetic.wallet.core.covenants.CovenantTemplateId.DAILY_SPEND_LIMIT,
+            dailyParams.copy(spentInWindowSompi = 40_000_000L),
+            KaspaNetwork.TESTNET_10,
         )
         assertTrue(
             com.kaspakinetic.wallet.core.covenants.CovenantCompiler.buildSignAndVerifySpendTxV1(
                 dailyCov, dailyUtxo, "spendWithinLimit",
                 outputs = listOf(
                     KaspaMassAndTx.TxOutput(40_000_000L, 0, altSpk, altAddr),
-                    KaspaMassAndTx.TxOutput(159_990_000L, 0, KaspaCrypto.hexToBytes(dailyUtxo.scriptPublicKeyHex), dailyUtxo.address, KaspaMassAndTx.CovenantBinding(0, dummyCovId)),
+                    KaspaMassAndTx.TxOutput(159_990_000L, 0, dailyNextBundle.p2shScriptPubKey, dailyNextBundle.p2shAddress, KaspaMassAndTx.CovenantBinding(0, dummyCovId)),
                 ),
                 signerPrivateKeys = listOf(ownerPriv),
             ).vmResult!!.success,
+        )
+        assertTrue(
+            "v2 DailySpendLimit MUST reject resetting spent=0 on continuation",
+            runCatching {
+                com.kaspakinetic.wallet.core.covenants.CovenantCompiler.buildSignAndVerifySpendTxV1(
+                    dailyCov, dailyUtxo, "spendWithinLimit",
+                    outputs = listOf(
+                        KaspaMassAndTx.TxOutput(40_000_000L, 0, altSpk, altAddr),
+                        KaspaMassAndTx.TxOutput(159_990_000L, 0, KaspaCrypto.hexToBytes(dailyUtxo.scriptPublicKeyHex), dailyUtxo.address, KaspaMassAndTx.CovenantBinding(0, dummyCovId)),
+                    ),
+                    signerPrivateKeys = listOf(ownerPriv),
+                )
+            }.isFailure,
         )
         assertTrue(
             runCatching {
@@ -2118,7 +2155,7 @@ class KaspaCoreUnitTest {
                     dailyCov, dailyUtxo, "spendWithinLimit",
                     outputs = listOf(
                         KaspaMassAndTx.TxOutput(60_000_000L, 0, altSpk, altAddr),
-                        KaspaMassAndTx.TxOutput(139_990_000L, 0, KaspaCrypto.hexToBytes(dailyUtxo.scriptPublicKeyHex), dailyUtxo.address, KaspaMassAndTx.CovenantBinding(0, dummyCovId)),
+                        KaspaMassAndTx.TxOutput(139_990_000L, 0, dailyNextBundle.p2shScriptPubKey, dailyNextBundle.p2shAddress, KaspaMassAndTx.CovenantBinding(0, dummyCovId)),
                     ),
                     signerPrivateKeys = listOf(ownerPriv),
                 )
@@ -2196,23 +2233,31 @@ class KaspaCoreUnitTest {
             ).vmResult!!.success,
         )
 
-        // 7. Recurring Allowance (Mecenas): pull allowance + owner cancel
+        // 7. Recurring Allowance (Mecenas): keyless tx.time pull allowance + owner cancel
+        val recDueMs = 1_800_000_000_000L
+        val recIntervalMs = 86_400_000L
+        val recParams = com.kaspakinetic.wallet.core.covenants.CovenantParams(
+            ownerPubKeyHex = ownerPubHex, ownerAddress = ownerAddr,
+            recipientAddress = altAddr, recipientPubKeyHex = altPubHex,
+            allowanceSompi = 25_000_000L, nextDueTimeMs = recDueMs, intervalMs = recIntervalMs,
+        )
         val (recCov, recUtxo) = makeTrackedAndUtxo(
             com.kaspakinetic.wallet.core.covenants.CovenantTemplateId.RECURRING_ALLOWANCE,
-            com.kaspakinetic.wallet.core.covenants.CovenantParams(
-                ownerPubKeyHex = ownerPubHex, ownerAddress = ownerAddr,
-                recipientAddress = altAddr, recipientPubKeyHex = altPubHex,
-                allowanceSompi = 25_000_000L, periodDaa = 1_000L,
-            ),
+            recParams,
+        )
+        val recNextBundle = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.compile(
+            com.kaspakinetic.wallet.core.covenants.CovenantTemplateId.RECURRING_ALLOWANCE,
+            recParams.copy(nextDueTimeMs = recDueMs + recIntervalMs),
+            KaspaNetwork.TESTNET_10,
         )
         assertTrue(
             com.kaspakinetic.wallet.core.covenants.CovenantCompiler.buildSignAndVerifySpendTxV1(
                 recCov, recUtxo, "withdraw",
                 outputs = listOf(
                     KaspaMassAndTx.TxOutput(25_000_000L, 0, altSpk, altAddr),
-                    KaspaMassAndTx.TxOutput(174_990_000L, 0, KaspaCrypto.hexToBytes(recUtxo.scriptPublicKeyHex), recUtxo.address, KaspaMassAndTx.CovenantBinding(0, dummyCovId)),
+                    KaspaMassAndTx.TxOutput(174_990_000L, 0, recNextBundle.p2shScriptPubKey, recNextBundle.p2shAddress, KaspaMassAndTx.CovenantBinding(0, dummyCovId)),
                 ),
-                sequence = 1_000L, virtualDaaScore = 1_002_000L, signerPrivateKeys = listOf(altPriv),
+                lockTime = recDueMs, currentTimeMs = recDueMs + 1_000L, signerPrivateKeys = emptyList(),
             ).vmResult!!.success,
         )
         assertTrue(
@@ -2542,14 +2587,19 @@ class KaspaCoreUnitTest {
             covenantId = covId,
         )
 
-        // 1. Immediate Day-1 spend (ageDaa = 0!) within 5 KAS cap MUST SUCCEED immediately!
+        // 1. Immediate Day-1 spend (ageDaa = 0!) within 5 KAS cap MUST SUCCEED immediately into spent=4 KAS successor!
+        val day1NextBundle = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.compile(
+            com.kaspakinetic.wallet.core.covenants.CovenantTemplateId.DAILY_SPEND_LIMIT,
+            params.copy(spentInWindowSompi = 4L * SOMPI_PER_KAS),
+            KaspaNetwork.TESTNET_10,
+        )
         val day1Spend = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.buildSignAndVerifySpendTxV1(
             covenant = cov,
             covenantUtxo = utxo,
             entryName = "spendWithinLimit",
             outputs = listOf(
                 KaspaMassAndTx.TxOutput(4L * SOMPI_PER_KAS, 0, ownerSpk, ownerAddr),
-                KaspaMassAndTx.TxOutput(5_500_000_000L, 0, bundle.p2shScriptPubKey, bundle.p2shAddress, KaspaMassAndTx.CovenantBinding(0, covId)),
+                KaspaMassAndTx.TxOutput(5_999_000_000L, 0, day1NextBundle.p2shScriptPubKey, day1NextBundle.p2shAddress, KaspaMassAndTx.CovenantBinding(0, covId)),
             ),
             virtualDaaScore = 1_000_000L, // Zero blocks aged -> Day 1 immediate!
             signerPrivateKeys = listOf(priv.copyOf()),
@@ -2557,6 +2607,11 @@ class KaspaCoreUnitTest {
         assertTrue(day1Spend.vmResult!!.success)
 
         // 2. Dynamic reset spend (`spendAfterReset`) MUST FAIL before windowDaa ages and PASS once ageDaa >= windowDaa
+        val resetNextBundle = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.compile(
+            com.kaspakinetic.wallet.core.covenants.CovenantTemplateId.DAILY_SPEND_LIMIT,
+            params.copy(spentInWindowSompi = 5L * SOMPI_PER_KAS),
+            KaspaNetwork.TESTNET_10,
+        )
         assertTrue(
             "spendAfterReset must fail before windowDaa elapses (ageDaa=100 < 600)",
             runCatching {
@@ -2564,7 +2619,7 @@ class KaspaCoreUnitTest {
                     covenant = cov, covenantUtxo = utxo, entryName = "spendAfterReset",
                     outputs = listOf(
                         KaspaMassAndTx.TxOutput(5L * SOMPI_PER_KAS, 0, ownerSpk, ownerAddr),
-                        KaspaMassAndTx.TxOutput(4_500_000_000L, 0, bundle.p2shScriptPubKey, bundle.p2shAddress, KaspaMassAndTx.CovenantBinding(0, covId)),
+                        KaspaMassAndTx.TxOutput(4_999_000_000L, 0, resetNextBundle.p2shScriptPubKey, resetNextBundle.p2shAddress, KaspaMassAndTx.CovenantBinding(0, covId)),
                     ),
                     sequence = 600L, virtualDaaScore = 1_000_100L, signerPrivateKeys = listOf(priv.copyOf()),
                 )
@@ -2575,7 +2630,7 @@ class KaspaCoreUnitTest {
                 covenant = cov, covenantUtxo = utxo, entryName = "spendAfterReset",
                 outputs = listOf(
                     KaspaMassAndTx.TxOutput(5L * SOMPI_PER_KAS, 0, ownerSpk, ownerAddr),
-                    KaspaMassAndTx.TxOutput(4_500_000_000L, 0, bundle.p2shScriptPubKey, bundle.p2shAddress, KaspaMassAndTx.CovenantBinding(0, covId)),
+                    KaspaMassAndTx.TxOutput(4_999_000_000L, 0, resetNextBundle.p2shScriptPubKey, resetNextBundle.p2shAddress, KaspaMassAndTx.CovenantBinding(0, covId)),
                 ),
                 sequence = 600L, virtualDaaScore = 1_000_700L, signerPrivateKeys = listOf(priv.copyOf()),
             ).vmResult!!.success,
@@ -3085,16 +3140,16 @@ class KaspaCoreUnitTest {
         val heirPub = KaspaCrypto.xOnlyPublicKey(heirPriv)
         val heirAddr = KaspaAddress.encodePubKey(heirPub, KaspaNetwork.TESTNET_10)
 
-        val deadlineMs = 1_796_000_000_000L
-        val durMs = 30L * 86_400_000L
+        val inactivityDaa = 600L
+        val utxoBlockDaa = 10_000_000L
         val covId = "cd".repeat(32)
         val params = com.kaspakinetic.wallet.core.covenants.CovenantParams(
             ownerPubKeyHex = ownerPubHex,
             ownerAddress = ownerAddr,
             vaultSaltHex = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.generateVaultSaltHex(),
             heirAddress = heirAddr,
-            inactivityDeadlineMs = deadlineMs,
-            inactivityDurationMs = durMs,
+            inactivityDaa = inactivityDaa,
+            keylessCsvHeir = true,
         )
         val bundle = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.compile(
             com.kaspakinetic.wallet.core.covenants.CovenantTemplateId.DEAD_MANS_SWITCH,
@@ -3115,6 +3170,8 @@ class KaspaCoreUnitTest {
             abiArtifact = bundle.abiArtifact,
             params = params,
             liveBalanceSompi = 50L * SOMPI_PER_KAS,
+            liveUtxoBlockDaaScore = utxoBlockDaa,
+            templateVersion = com.kaspakinetic.wallet.core.covenants.COVENANT_TEMPLATE_VERSION_V2,
         )
         val utxo = UtxoItem(
             address = bundle.p2shAddress,
@@ -3122,26 +3179,27 @@ class KaspaCoreUnitTest {
             index = 0,
             amountSompi = 50L * SOMPI_PER_KAS,
             scriptPublicKeyHex = KaspaCrypto.bytesToHex(bundle.p2shScriptPubKey),
+            blockDaaScore = utxoBlockDaa,
             covenantId = covId,
         )
 
-        // Before deadline -> blocked
-        assertNull(com.kaspakinetic.wallet.core.covenants.CovenantKeylessExecutor.buildDueKeylessTx(tracked, utxo, pastMedianTimeMs = deadlineMs - 1_000L))
+        // Before inactivityDaa elapses -> blocked
+        assertNull(
+            com.kaspakinetic.wallet.core.covenants.CovenantKeylessExecutor.buildDueKeylessTx(
+                tracked, utxo, pastMedianTimeMs = 1_800_000_000_000L, virtualDaaScore = utxoBlockDaa + inactivityDaa - 1L,
+            ),
+        )
 
-        // After deadline -> keyless 0-KAS heirClaim succeeds with 0 private keys!
-        val claim = com.kaspakinetic.wallet.core.covenants.CovenantKeylessExecutor.buildDueKeylessTx(tracked, utxo, pastMedianTimeMs = deadlineMs + 1_000L)
+        // After inactivityDaa elapses -> keyless 0-KAS heirClaim succeeds with 0 private keys!
+        val claim = com.kaspakinetic.wallet.core.covenants.CovenantKeylessExecutor.buildDueKeylessTx(
+            tracked, utxo, pastMedianTimeMs = 1_800_000_000_000L, virtualDaaScore = utxoBlockDaa + inactivityDaa + 10L,
+        )
         assertNotNull(claim)
         assertTrue(claim!!.first.vmResult?.success == true)
         assertEquals(heirAddr, claim.first.rawTx.outputs[0].address)
         assertTrue("Fee must be <= MAX_KEYLESS_FEE_SOMPI", claim.first.feeSompi <= com.kaspakinetic.wallet.core.covenants.CovenantCompiler.MAX_KEYLESS_FEE_SOMPI)
 
-        // Owner checkIn(sig) advances deadline into successor P2SH preserving covenant_id!
-        val nextParams = params.copy(inactivityDeadlineMs = deadlineMs + durMs)
-        val nextBundle = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.compile(
-            com.kaspakinetic.wallet.core.covenants.CovenantTemplateId.DEAD_MANS_SWITCH,
-            nextParams,
-            KaspaNetwork.TESTNET_10,
-        )
+        // Owner checkIn(sig) preserves fixed P2SH + covenant_id and resets CSV age!
         val checkInTx = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.buildSignAndVerifySpendTxV1(
             covenant = tracked,
             covenantUtxo = utxo,
@@ -3150,14 +3208,46 @@ class KaspaCoreUnitTest {
                 KaspaMassAndTx.TxOutput(
                     valueSompi = 50L * SOMPI_PER_KAS - 350_000L,
                     scriptPublicKeyVersion = 0,
-                    scriptPublicKey = nextBundle.p2shScriptPubKey,
-                    address = nextBundle.p2shAddress,
+                    scriptPublicKey = bundle.p2shScriptPubKey,
+                    address = bundle.p2shAddress,
                     covenant = KaspaMassAndTx.CovenantBinding(0, covId),
                 ),
             ),
             signerPrivateKeys = listOf(ownerPriv),
         )
         assertTrue(checkInTx.vmResult?.success == true)
+
+        // Legacy v1 tx.time DeadMansSwitch still permits terminal keyless heirClaim via LegacyV1ExitReconstructor
+        val legacyDeadlineMs = 1_796_000_000_000L
+        val legacyParams = params.copy(
+            inactivityDaa = 0L,
+            inactivityDeadlineMs = legacyDeadlineMs,
+            inactivityDurationMs = 30L * 86_400_000L,
+            keylessCsvHeir = false,
+        )
+        val legacyBundle = com.kaspakinetic.wallet.core.covenants.LegacyV1ExitReconstructor.reconstructForExitOnly(
+            com.kaspakinetic.wallet.core.covenants.CovenantTemplateId.DEAD_MANS_SWITCH,
+            legacyParams,
+            KaspaNetwork.TESTNET_10,
+        )
+        val legacyTracked = tracked.copy(
+            currentP2shAddress = legacyBundle.p2shAddress,
+            currentRedeemScriptHex = KaspaCrypto.bytesToHex(legacyBundle.redeemScript),
+            redeemScriptHashHex = legacyBundle.redeemScriptHashHex,
+            silSource = legacyBundle.silSource,
+            abiArtifact = legacyBundle.abiArtifact,
+            params = legacyParams,
+            templateVersion = com.kaspakinetic.wallet.core.covenants.COVENANT_TEMPLATE_VERSION_V1,
+        )
+        val legacyUtxo = utxo.copy(
+            address = legacyBundle.p2shAddress,
+            scriptPublicKeyHex = KaspaCrypto.bytesToHex(legacyBundle.p2shScriptPubKey),
+        )
+        val legacyClaim = com.kaspakinetic.wallet.core.covenants.CovenantKeylessExecutor.buildDueKeylessTx(
+            legacyTracked, legacyUtxo, pastMedianTimeMs = legacyDeadlineMs + 1_000L,
+        )
+        assertNotNull("Legacy v1 tx.time DMS terminal heirClaim must still work", legacyClaim)
+        assertTrue(legacyClaim!!.first.vmResult?.success == true)
     }
 
     @Test
@@ -3869,7 +3959,8 @@ class KaspaCoreUnitTest {
             recoveryAddress = recovAddr,
             unvaultDelayDaa = 1_200L,
             heirAddress = heirAddr,
-            inactivityDeadlineMs = unlockTimeMs,
+            inactivityDaa = 1_200L,
+            keylessCsvHeir = true,
             inactivityDurationMs = 86_400_000L,
             dailyCapSompi = 3L * SOMPI_PER_KAS,
             windowDaa = 864_000L,
@@ -4066,6 +4157,7 @@ class KaspaCoreUnitTest {
                             covenant = cov,
                             covenantUtxo = liveUtxo,
                             pastMedianTimeMs = pastMedianAfterUnlock,
+                            virtualDaaScore = baseDaa + 2_000L,
                             preferredEntry = "heirClaim",
                         )
                         assertNotNull("$modeName DMS keyless heirClaim must succeed", keylessHeir)
@@ -4320,7 +4412,7 @@ class KaspaCoreUnitTest {
             candidateDestAddresses = listOf(ownerAddr, destAddr),
         ).single()
         assertEquals(1, rescuedClaw.params.vaultStage)
-        assertEquals(destAddr, rescuedClaw.params.pendingUnvaultDestAddress)
+        // v2 ClawbackVault Stage 1 is destination-agnostic (9-byte stage prefix); completeUnvault sweeps to destAddr
         assertTrue(
             com.kaspakinetic.wallet.core.covenants.CovenantCompiler.buildSignAndVerifySpendTxV1(
                 covenant = rescuedClaw,
@@ -4414,7 +4506,7 @@ class KaspaCoreUnitTest {
             ).vmResult!!.success,
         )
 
-        // --- D. Dead Man's Switch after Check-In KKCV1 transition ---
+        // --- D. Legacy v1 Dead Man's Switch after Check-In KKCV1 transition (exit-only drift rescue) ---
         val dmsCovId = "d4".repeat(32)
         val dms0Params = com.kaspakinetic.wallet.core.covenants.CovenantParams(
             ownerPubKeyHex = ownerPubHex,
@@ -4424,11 +4516,11 @@ class KaspaCoreUnitTest {
             inactivityDeadlineMs = startDueMs,
             inactivityDurationMs = intervalMs,
         )
-        val dms0Bundle = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.compile(
+        val dms0Bundle = com.kaspakinetic.wallet.core.covenants.LegacyV1ExitReconstructor.reconstructForExitOnly(
             com.kaspakinetic.wallet.core.covenants.CovenantTemplateId.DEAD_MANS_SWITCH, dms0Params, network,
         )
         val dms1Params = dms0Params.copy(inactivityDeadlineMs = startDueMs + 2L * intervalMs)
-        val dms1Bundle = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.compile(
+        val dms1Bundle = com.kaspakinetic.wallet.core.covenants.LegacyV1ExitReconstructor.reconstructForExitOnly(
             com.kaspakinetic.wallet.core.covenants.CovenantTemplateId.DEAD_MANS_SWITCH, dms1Params, network,
         )
         val dmsKey = com.kaspakinetic.wallet.core.covenants.CovenantCompiler.canonicalKeyFor(
@@ -4447,6 +4539,7 @@ class KaspaCoreUnitTest {
             silSource = dms0Bundle.silSource,
             abiArtifact = dms0Bundle.abiArtifact,
             params = dms0Params,
+            templateVersion = com.kaspakinetic.wallet.core.covenants.COVENANT_TEMPLATE_VERSION_V1,
         )
         val checkInRecipe = staleDms0.copy(
             currentP2shAddress = dms1Bundle.p2shAddress,

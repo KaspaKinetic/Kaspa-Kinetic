@@ -582,6 +582,15 @@ fun TrackedCovenantRowCard(
                 textAlign = androidx.compose.ui.text.style.TextAlign.Start,
                 modifier = Modifier.fillMaxWidth(),
             )
+            if (covenant.isLegacyV1 && covenant.liveStatus != CovenantStatus.SETTLED) {
+                Text(
+                    text = com.kaspakinetic.wallet.core.covenants.LegacyV1ExitReconstructor.LEGACY_V1_BANNER_MESSAGE,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFFF39C12),
+                    maxLines = 2,
+                )
+            }
         }
         Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(

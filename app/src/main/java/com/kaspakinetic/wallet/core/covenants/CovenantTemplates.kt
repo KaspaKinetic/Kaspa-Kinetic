@@ -140,7 +140,21 @@ data class TrackedCovenant(
     val localBroadcastAtMs: Long = 0L,
     // Non-zero when plain unbound KAS was sent externally straight to the covenant's P2SH address
     val strayUnboundBalanceSompi: Long = 0L,
-)
+    // Template version: 1 = legacy v1.0.0 (Exit-Only), 2 = hardened v1.0.1 (v2).
+    // Defaults to 0 so existing v1.0.0 JSON records without this field are detected via compilerVersion.
+    val templateVersion: Int = 0,
+) {
+    /**
+     * True iff this covenant was compiled under the legacy `v1.0.0` (`silverscript-kinetic-0.1.0`)
+     * template family and is therefore restricted to **terminal exit-only** operations.
+     */
+    val isLegacyV1: Boolean
+        get() = when {
+            templateVersion == COVENANT_TEMPLATE_VERSION_V1 -> true
+            templateVersion >= COVENANT_TEMPLATE_VERSION_V2 -> false
+            else -> abiArtifact.compilerVersion != SIL_COMPILER_VERSION
+        }
+}
 
 data class CompiledCovenantBundle(
     val templateId: CovenantTemplateId,
@@ -411,17 +425,35 @@ object CovenantCompiler {
     const val COVENANT_TX_FEE_BUFFER_SOMPI: Long = 350_000L
     // Max miner fee permitted inside keyless anyone-can-trigger paths (prevents fee-burn griefing: 0.01 KAS)
     const val MAX_KEYLESS_FEE_SOMPI: Long = 1_000_000L
+    // Max miner fee permitted inside protected signed covenant continuation/spend paths (SH-03):
+    // 0.05 KAS accommodates Toccata KIP-9 storage mass down to ~0.25 KAS outputs + KKCV1 state payloads
+    // while strictly capping any single-tx miner-fee-burn DoS.
+    const val MAX_PROTECTED_FEE_SOMPI: Long = 5_000_000L
+    // Minimum RecurringAllowance payout (>= 2 * MAX_KEYLESS_FEE_SOMPI = 0.02 KAS) so minLoopPayout > 0 always
+    const val MIN_RECURRING_ALLOWANCE_SOMPI: Long = 2L * MAX_KEYLESS_FEE_SOMPI
+    // Canonical 9-byte state header length: [0x08][8-byte LE u64 state]
+    const val STATE_PREFIX_LEN_8B: Int = 9
+    // Hard P2SH redeem-script push-element ceiling (520 bytes) and max whitelist addresses (3)
+    const val MAX_REDEEM_SCRIPT_BYTES: Int = 520
+    const val MAX_WHITELIST_ADDRESSES: Int = 3
     // Versioned P2SH prefix bytes (`00 00 aa 20`) and suffix (`87`) for on-chain OP_CAT self-introspection
     private val VERSIONED_P2SH_PREFIX = byteArrayOf(0x00, 0x00, KaspaAddress.OP_BLAKE2B, 0x20)
     private val VERSIONED_P2SH_SUFFIX = byteArrayOf(KaspaAddress.OP_EQUAL)
 
-    /** Extracts the immutable script suffix (`bytes[9..end]`) of a v3.2 keyless `tx.time` Recurring Allowance script. */
-    fun extractSubscriptionScriptSuffix(redeemScript: ByteArray): ByteArray {
-        require(redeemScript.size > 9 && redeemScript[0] == 0x08.toByte()) {
-            "Not a v3.2 keyless tx.time Recurring Allowance redeemScript"
+    /**
+     * Extracts the immutable script suffix (`bytes[9..end]`) of any canonical 9-byte state-prefixed
+     * `v2` covenant redeem script (`RecurringAllowance`, `DailySpendLimit`, `ClawbackVault`).
+     */
+    fun extractStatePrefixScriptSuffix(redeemScript: ByteArray): ByteArray {
+        require(redeemScript.size > STATE_PREFIX_LEN_8B && redeemScript[0] == 0x08.toByte()) {
+            "Redeem script does not carry a canonical 9-byte [0x08][u64_le] state prefix"
         }
-        return redeemScript.copyOfRange(9, redeemScript.size)
+        return redeemScript.copyOfRange(STATE_PREFIX_LEN_8B, redeemScript.size)
     }
+
+    /** Extracts the immutable script suffix (`bytes[9..end]`) of a keyless `tx.time` Recurring Allowance script. */
+    fun extractSubscriptionScriptSuffix(redeemScript: ByteArray): ByteArray =
+        extractStatePrefixScriptSuffix(redeemScript)
 
     /** True if this Recurring Allowance uses the v3.2 keyless `tx.time` self-advancing script. */
     fun isKeylessTimeBasedSubscription(params: CovenantParams): Boolean =
@@ -566,8 +598,11 @@ object CovenantCompiler {
     }
 
     /**
-     * Compiles any of the 7 curated consumer covenants into executable Kaspa Script bytecode +
-     * portable `SilAbiArtifact` + unique salted P2SH address.
+     * Compiles any of the 7 curated consumer covenants into hardened `v2` (`silverscript-kinetic-0.2.0`)
+     * executable Kaspa Script bytecode + portable `SilAbiArtifact` + unique salted P2SH address.
+     *
+     * Legacy `v1.0.0` compilation is strictly isolated inside [LegacyV1ExitReconstructor] for
+     * read-only terminal exit reconstruction and can NEVER be emitted here.
      */
     fun compile(
         templateId: CovenantTemplateId,
@@ -579,18 +614,22 @@ object CovenantCompiler {
         val runtimeFields = ArrayList<SilFieldArtifact>()
         val scriptBuilder = KaspaScriptBuilder()
         val silSource: String
+        var stateSpan = SilStateSpanArtifact(offset = 0, len = 0)
 
-        // Unique per-vault salt prefix prevents identical parameters from ever colliding on the same P2SH address!
-        // (For v3.2 keyless tx.time Recurring Allowance, the salt lives right after the 9-byte `nextDueTimeMs` header
-        // inside the immutable script suffix so byte[0..8] is ALWAYS `0x08 <8-byte LE nextDueTimeMs>`!)
-        val isKeylessTimeSub = templateId == CovenantTemplateId.RECURRING_ALLOWANCE && isKeylessTimeBasedSubscription(params)
+        // State-prefixed v2 covenants place their canonical 9-byte `[0x08][u64_le state]` header
+        // at bytes[0..8], with `OP_SWAP` + `<salt> OP_DROP` starting at byte 9 inside `immutableSuffix`.
+        val hasCanonical9BytePrefix = templateId in setOf(
+            CovenantTemplateId.CLAWBACK_VAULT,
+            CovenantTemplateId.DAILY_SPEND_LIMIT,
+            CovenantTemplateId.RECURRING_ALLOWANCE,
+        )
         val cleanSaltHex = params.vaultSaltHex.trim()
         val saltBytes: ByteArray? = if (cleanSaltHex.isNotEmpty() && cleanSaltHex.length % 2 == 0) {
             runCatching { KaspaCrypto.hexToBytes(cleanSaltHex) }.getOrNull()?.takeIf { it.isNotEmpty() }
         } else {
             null
         }
-        if (!isKeylessTimeSub && saltBytes != null) {
+        if (!hasCanonical9BytePrefix && saltBytes != null) {
             scriptBuilder.pushData(saltBytes)
             scriptBuilder.op(KaspaOpcodes.OP_DROP)
         }
@@ -628,21 +667,102 @@ object CovenantCompiler {
             }
         }
 
-        // Shared KIP-20 stateful Top-Up branch: output 0 keeps identical SPK & covenant_id and grows balance
-        fun KaspaScriptBuilder.emitStatefulTopUp(pk: ByteArray) {
-            pushInt(0L)
-            op(KaspaOpcodes.OP_TXOUTPUTSPK)
+        // SH-01: Pin protected covenant execution strictly to input 0 (prevents multi-input shared-output drains)
+        fun KaspaScriptBuilder.emitRequireInputIndexZero() {
             op(KaspaOpcodes.OP_TXINPUTINDEX)
-            op(KaspaOpcodes.OP_TXINPUTSPK)
-            op(KaspaOpcodes.OP_EQUALVERIFY)
+            pushInt(0L)
+            op(KaspaOpcodes.OP_NUMEQUALVERIFY)
+        }
+
+        // SH-02: True KIP-20 bound singleton continuation at output `contIdx` (rejects unbound zero-hash & splits)
+        fun KaspaScriptBuilder.emitRequireBoundSingletonContinuation(contIdx: Long) {
+            pushInt(0L)
+            op(KaspaOpcodes.OP_AUTHOUTPUTCOUNT)
+            pushInt(1L)
+            op(KaspaOpcodes.OP_NUMEQUALVERIFY)
+            pushInt(0L)
+            pushInt(0L)
+            op(KaspaOpcodes.OP_AUTHOUTPUTIDX)
+            pushInt(contIdx)
+            op(KaspaOpcodes.OP_NUMEQUALVERIFY)
+            pushInt(0L)
+            op(KaspaOpcodes.OP_INPUTCOVENANTID)
+            op(KaspaOpcodes.OP_DUP)
+            op(KaspaOpcodes.OP_COVINPUTCOUNT)
+            pushInt(1L)
+            op(KaspaOpcodes.OP_NUMEQUALVERIFY)
+            op(KaspaOpcodes.OP_COVOUTPUTCOUNT)
+            pushInt(1L)
+            op(KaspaOpcodes.OP_NUMEQUALVERIFY)
+        }
+
+        // SH-02: True KIP-20 bound singleton terminal close (rejects unbound zero-hash & rogue continuations)
+        fun KaspaScriptBuilder.emitRequireBoundTerminalClose() {
+            op(KaspaOpcodes.OP_TXINPUTINDEX)
+            op(KaspaOpcodes.OP_AUTHOUTPUTCOUNT)
+            pushInt(0L)
+            op(KaspaOpcodes.OP_NUMEQUALVERIFY)
             op(KaspaOpcodes.OP_TXINPUTINDEX)
             op(KaspaOpcodes.OP_INPUTCOVENANTID)
+            op(KaspaOpcodes.OP_DUP)
+            op(KaspaOpcodes.OP_COVINPUTCOUNT)
+            pushInt(1L)
+            op(KaspaOpcodes.OP_NUMEQUALVERIFY)
+            op(KaspaOpcodes.OP_COVOUTPUTCOUNT)
             pushInt(0L)
-            op(KaspaOpcodes.OP_OUTPUTCOVENANTID)
-            op(KaspaOpcodes.OP_EQUALVERIFY)
+            op(KaspaOpcodes.OP_NUMEQUALVERIFY)
+        }
+
+        // SH-03: Conserve inputs[0].value into outputs[0] within explicit maxFee (`out0 + maxFee >= in0`)
+        fun KaspaScriptBuilder.emitRequireSingleOutputConservation(maxFee: Long) {
             pushInt(0L)
             op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
-            op(KaspaOpcodes.OP_TXINPUTINDEX)
+            pushInt(maxFee)
+            op(KaspaOpcodes.OP_ADD)
+            pushInt(0L)
+            op(KaspaOpcodes.OP_TXINPUTAMOUNT)
+            op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
+            op(KaspaOpcodes.OP_VERIFY)
+        }
+
+        // SH-03: Conserve inputs[0].value across outputs[0] + outputs[1] within explicit maxFee
+        fun KaspaScriptBuilder.emitRequireTwoOutputConservation(maxFee: Long) {
+            pushInt(0L)
+            op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
+            pushInt(1L)
+            op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
+            op(KaspaOpcodes.OP_ADD)
+            pushInt(maxFee)
+            op(KaspaOpcodes.OP_ADD)
+            pushInt(0L)
+            op(KaspaOpcodes.OP_TXINPUTAMOUNT)
+            op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
+            op(KaspaOpcodes.OP_VERIFY)
+        }
+
+        // Wrap raw redeem script bytes on top of stack into versioned P2SH SPK (`00 00 aa 20 <blake2b> 87`)
+        fun KaspaScriptBuilder.emitWrapVersionedP2sh() {
+            op(KaspaOpcodes.OP_BLAKE2B)
+            pushData(VERSIONED_P2SH_PREFIX)
+            op(KaspaOpcodes.OP_SWAP)
+            op(KaspaOpcodes.OP_CAT)
+            pushData(VERSIONED_P2SH_SUFFIX)
+            op(KaspaOpcodes.OP_CAT)
+        }
+
+        // Hardened KIP-20 stateful Top-Up branch (v2):
+        // inputIdx == 0, outputs[0].spk == inputs[0].spk, KIP-20 singleton at contIdx=0, outputs[0].value >= inputs[0].value
+        fun KaspaScriptBuilder.emitStatefulTopUp(pk: ByteArray) {
+            emitRequireInputIndexZero()
+            pushInt(0L)
+            op(KaspaOpcodes.OP_TXOUTPUTSPK)
+            pushInt(0L)
+            op(KaspaOpcodes.OP_TXINPUTSPK)
+            op(KaspaOpcodes.OP_EQUALVERIFY)
+            emitRequireBoundSingletonContinuation(0L)
+            pushInt(0L)
+            op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
+            pushInt(0L)
             op(KaspaOpcodes.OP_TXINPUTAMOUNT)
             op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
             op(KaspaOpcodes.OP_VERIFY)
@@ -650,16 +770,18 @@ object CovenantCompiler {
             op(KaspaOpcodes.OP_CHECKSIG)
         }
 
-        // Shared stateless P2SH Top-Up branch: output 0 keeps exact same SPK and strictly preserves/grows balance
+        // Hardened stateless P2SH Top-Up branch (v2):
+        // inputIdx == 0, outputs[0].spk == inputs[0].spk, outputs[0].value >= inputs[0].value
         fun KaspaScriptBuilder.emitStatelessTopUp(pk: ByteArray) {
+            emitRequireInputIndexZero()
             pushInt(0L)
             op(KaspaOpcodes.OP_TXOUTPUTSPK)
-            op(KaspaOpcodes.OP_TXINPUTINDEX)
+            pushInt(0L)
             op(KaspaOpcodes.OP_TXINPUTSPK)
             op(KaspaOpcodes.OP_EQUALVERIFY)
             pushInt(0L)
             op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
-            op(KaspaOpcodes.OP_TXINPUTINDEX)
+            pushInt(0L)
             op(KaspaOpcodes.OP_TXINPUTAMOUNT)
             op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
             op(KaspaOpcodes.OP_VERIFY)
@@ -672,84 +794,141 @@ object CovenantCompiler {
                 val alarmPk = decodePubKey32(params.alarmPubKeyHex.ifBlank { params.ownerPubKeyHex }, "alarmPubKey")
                 val recoverySpk = decodeVersionedSpk(params.recoveryAddress.ifBlank { params.ownerAddress }, network)
                 val delayDaa = params.unvaultDelayDaa.coerceIn(10L, MAX_HODL_LOCK_DAA)
+                val stage = params.vaultStage.coerceIn(0, 1)
+                val stage8 = KaspaScriptBuilder.serializeScriptInt(stage.toLong(), fixedLen = 8)
+                val stage1Prefix9 = byteArrayOf(0x08) + KaspaScriptBuilder.serializeScriptInt(1L, fixedLen = 8)
+                stateSpan = SilStateSpanArtifact(offset = 0, len = STATE_PREFIX_LEN_8B)
                 runtimeFields += SilFieldArtifact("stage", "int")
-                val tagUnvault = addEntryDef("initiateUnvault", "initiateUnvault(sig)", listOf("hotSig" to "sig"))
+
+                val tagUnvault = addEntryDef(
+                    "initiateUnvault",
+                    "initiateUnvault(byte[],sig)",
+                    listOf("scriptSuffix" to "byte[]", "hotSig" to "sig"),
+                )
                 val tagComplete = addEntryDef("completeUnvault", "completeUnvault(sig)", listOf("hotSig" to "sig"))
                 val tagClawback = addEntryDef("alarmClawback", "alarmClawback(sig)", listOf("alarmSig" to "sig"))
                 val tagTopUp = addEntryDef("topUp", "topUp(sig)", listOf("ownerSig" to "sig"))
 
+                // Canonical 9-byte state header: bytes[0..8] = 0x08 <8-byte LE stage>
+                scriptBuilder.pushRawBytes(stage8)
+                // Start of immutableSuffix (bytes[9..end])
+                scriptBuilder.op(KaspaOpcodes.OP_SWAP)
+                if (saltBytes != null) {
+                    scriptBuilder.pushData(saltBytes)
+                    scriptBuilder.op(KaspaOpcodes.OP_DROP)
+                }
+
                 emitDispatchChain(
                     listOf(
                         tagUnvault to {
-                            // Require stage == 0, check hotSig, preserve KIP-20 covenant_id on output 0
-                            pushInt(params.vaultStage.toLong())
+                            // Stack: [scriptSuffix (S), hotSig, stage8]
+                            emitRequireInputIndexZero()
+                            op(KaspaOpcodes.OP_DUP)
+                            op(KaspaOpcodes.OP_BIN2NUM)
                             pushInt(0L)
                             op(KaspaOpcodes.OP_NUMEQUALVERIFY)
-                            op(KaspaOpcodes.OP_TXINPUTINDEX)
-                            op(KaspaOpcodes.OP_INPUTCOVENANTID)
+                            // Authenticate current script (0x08 || stage8 || S) == inputs[0].spk
+                            pushInt(2L)
+                            op(KaspaOpcodes.OP_PICK) // [S, hotSig, stage8, S]
+                            op(KaspaOpcodes.OP_SWAP) // [S, hotSig, S, stage8]
+                            pushInt(8L)
+                            op(KaspaOpcodes.OP_SWAP)
+                            op(KaspaOpcodes.OP_CAT) // [S, hotSig, S, 0x08||stage8]
+                            op(KaspaOpcodes.OP_SWAP)
+                            op(KaspaOpcodes.OP_CAT) // [S, hotSig, 0x08||stage8||S]
+                            emitWrapVersionedP2sh()
                             pushInt(0L)
-                            op(KaspaOpcodes.OP_OUTPUTCOVENANTID)
-                            op(KaspaOpcodes.OP_EQUALVERIFY)
+                            op(KaspaOpcodes.OP_TXINPUTSPK)
+                            op(KaspaOpcodes.OP_EQUALVERIFY) // [S, hotSig]
+                            // Authenticate Stage 1 successor (0x08 || 1_u64le || S) == outputs[0].spk
+                            op(KaspaOpcodes.OP_SWAP) // [hotSig, S]
+                            pushData(stage1Prefix9) // [hotSig, S, stage1Prefix9]
+                            op(KaspaOpcodes.OP_SWAP)
+                            op(KaspaOpcodes.OP_CAT) // [hotSig, stage1Prefix9||S]
+                            emitWrapVersionedP2sh()
+                            pushInt(0L)
+                            op(KaspaOpcodes.OP_TXOUTPUTSPK)
+                            op(KaspaOpcodes.OP_EQUALVERIFY) // [hotSig]
+                            emitRequireBoundSingletonContinuation(0L)
+                            emitRequireSingleOutputConservation(MAX_PROTECTED_FEE_SOMPI)
                             pushData(ownerPk)
                             op(KaspaOpcodes.OP_CHECKSIG)
                         },
                         tagComplete to {
-                            // Require stage == 1, CSV delay (Kaspa CSV pops arg — NO OP_DROP!), check hotSig
-                            pushInt(params.vaultStage.toLong())
+                            // Stack: [hotSig, stage8]
+                            op(KaspaOpcodes.OP_BIN2NUM)
                             pushInt(1L)
                             op(KaspaOpcodes.OP_NUMEQUALVERIFY)
                             pushInt(delayDaa)
                             op(KaspaOpcodes.OP_CHECKSEQUENCEVERIFY)
-                            if (params.pendingUnvaultDestAddress.isNotBlank()) {
-                                val destSpk = decodeVersionedSpk(params.pendingUnvaultDestAddress, network)
-                                pushInt(0L)
-                                op(KaspaOpcodes.OP_TXOUTPUTSPK)
-                                pushData(destSpk)
-                                op(KaspaOpcodes.OP_EQUALVERIFY)
-                            }
+                            emitRequireBoundTerminalClose()
                             pushData(ownerPk)
                             op(KaspaOpcodes.OP_CHECKSIG)
                         },
                         tagClawback to {
-                            // Instant Alarm clawback exclusively to recoveryAddress
+                            // Stack: [alarmSig, stage8] — works in BOTH Stage 0 and Stage 1
+                            op(KaspaOpcodes.OP_DROP)
+                            emitRequireInputIndexZero()
                             pushInt(0L)
                             op(KaspaOpcodes.OP_TXOUTPUTSPK)
                             pushData(recoverySpk)
                             op(KaspaOpcodes.OP_EQUALVERIFY)
+                            emitRequireSingleOutputConservation(MAX_PROTECTED_FEE_SOMPI)
+                            emitRequireBoundTerminalClose()
                             pushData(alarmPk)
                             op(KaspaOpcodes.OP_CHECKSIG)
                         },
-                        tagTopUp to { emitStatefulTopUp(ownerPk) },
+                        tagTopUp to {
+                            // Stack: [ownerSig, stage8] — strictly restricted to Stage 0 so Stage 1 CSV timer cannot be reset
+                            op(KaspaOpcodes.OP_BIN2NUM)
+                            pushInt(0L)
+                            op(KaspaOpcodes.OP_NUMEQUALVERIFY)
+                            emitStatefulTopUp(ownerPk)
+                        },
                     ),
                 )
                 silSource = """
-                    pragma silverscript ^0.1.0;
+                    pragma silverscript ^0.2.0;
 
                     contract ClawbackVault(
                         pubkey hotKey,
                         pubkey alarmKey,
                         byte[] recoverySpk,
                         int unvaultDelayDaa,
-                        int stage
+                        int stage // 9-byte canonical prefix [0x08][u64_le stage]
                     ) {
-                        entry initiateUnvault(sig hotSig) {
+                        entry initiateUnvault(byte[] scriptSuffix, sig hotSig) {
+                            require(this.activeInputIndex == 0);
                             require(stage == 0);
-                            require(OpOutputCovenantId(0) == OpInputCovenantId(this.activeInputIndex));
+                            require(tx.inputs[0].scriptPubKey == p2sh(blake2b(0x08 + num2bin(stage, 8) + scriptSuffix)));
+                            require(tx.outputs[0].scriptPubKey == p2sh(blake2b(0x08 + num2bin(1, 8) + scriptSuffix)));
+                            require(OpAuthOutputCount(0) == 1 && OpAuthOutputIdx(0, 0) == 0);
+                            require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 1);
+                            require(tx.outputs[0].value + $MAX_PROTECTED_FEE_SOMPI >= tx.inputs[0].value);
                             require(checkSig(hotSig, hotKey));
                         }
                         entry completeUnvault(sig hotSig) {
                             require(stage == 1);
                             require(this.ageDaa >= unvaultDelayDaa);
+                            require(OpAuthOutputCount(this.activeInputIndex) == 0);
+                            require(OpCovInputCount(OpInputCovenantId(this.activeInputIndex)) == 1 && OpCovOutputCount(OpInputCovenantId(this.activeInputIndex)) == 0);
                             require(checkSig(hotSig, hotKey));
                         }
                         entry alarmClawback(sig alarmSig) {
+                            require(this.activeInputIndex == 0);
                             require(tx.outputs[0].scriptPubKey == recoverySpk);
+                            require(tx.outputs[0].value + $MAX_PROTECTED_FEE_SOMPI >= tx.inputs[0].value);
+                            require(OpAuthOutputCount(0) == 0);
+                            require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 0);
                             require(checkSig(alarmSig, alarmKey));
                         }
                         entry topUp(sig ownerSig) {
-                            require(tx.outputs[0].scriptPubKey == tx.inputs[this.activeInputIndex].scriptPubKey);
-                            require(OpOutputCovenantId(0) == OpInputCovenantId(this.activeInputIndex));
-                            require(tx.outputs[0].value >= tx.inputs[this.activeInputIndex].value);
+                            require(stage == 0);
+                            require(this.activeInputIndex == 0);
+                            require(tx.outputs[0].scriptPubKey == tx.inputs[0].scriptPubKey);
+                            require(OpAuthOutputCount(0) == 1 && OpAuthOutputIdx(0, 0) == 0);
+                            require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 1);
+                            require(tx.outputs[0].value >= tx.inputs[0].value);
                             require(checkSig(ownerSig, hotKey));
                         }
                     }
@@ -758,297 +937,293 @@ object CovenantCompiler {
 
             CovenantTemplateId.DEAD_MANS_SWITCH -> {
                 val heirSpk = decodeVersionedSpk(params.heirAddress.ifBlank { params.ownerAddress }, network)
-                val heirPk = resolveAddressPubKeyOrFallback(params.heirAddress, params.heirPubKeyHex, ownerPk)
-                val useTimeMode = isKeylessTimeBasedDeadMansSwitch(params)
-                val useKeylessCsv = isKeylessCsvDeadMansSwitch(params)
-                val deadlineMs = params.inactivityDeadlineMs
-                val timeoutDaa = params.inactivityDaa.coerceIn(10L, MAX_HODL_LOCK_DAA)
+                // Hardened v2 emits strictly the permanent fixed-address keyless CSV mode
+                val rawTimeoutDaa = if (params.inactivityDaa > 0L) {
+                    params.inactivityDaa
+                } else {
+                    (params.inactivityDurationMs / 1_000L) * DAA_BLOCKS_PER_SECOND
+                }
+                val timeoutDaa = rawTimeoutDaa.coerceIn(10L, MAX_HODL_LOCK_DAA)
                 val tagCheckIn = addEntryDef("checkIn", "checkIn(sig)", listOf("ownerSig" to "sig"))
                 val tagReclaim = addEntryDef("ownerReclaim", "ownerReclaim(sig)", listOf("ownerSig" to "sig"))
-                val tagClaim = if (useTimeMode || useKeylessCsv) {
-                    // KEYLESS anyone-can-trigger heirClaim once lock expires (0-KAS claimable)!
-                    addEntryDef("heirClaim", "heirClaim()", emptyList())
-                } else {
-                    addEntryDef("heirClaim", "heirClaim(sig)", listOf("heirSig" to "sig"))
-                }
+                val tagClaim = addEntryDef("heirClaim", "heirClaim()", emptyList())
                 val tagTopUp = addEntryDef("topUp", "topUp(sig)", listOf("ownerSig" to "sig"))
 
                 emitDispatchChain(
                     listOf(
                         tagCheckIn to {
-                            if (useTimeMode) {
-                                // Legacy v3.2-v3.7: owner advances inactivityDeadlineMs into successor P2SH preserving covenant_id
-                                op(KaspaOpcodes.OP_TXINPUTINDEX)
-                                op(KaspaOpcodes.OP_INPUTCOVENANTID)
-                                pushInt(0L)
-                                op(KaspaOpcodes.OP_OUTPUTCOVENANTID)
-                                op(KaspaOpcodes.OP_EQUALVERIFY)
-                                pushData(ownerPk)
-                                op(KaspaOpcodes.OP_CHECKSIG)
-                            } else {
-                                // v3.8 Permanent Fixed-Address CSV checkIn:
-                                // Self-spend preserving EXACT SAME P2SH scriptPubKey + KIP-20 covenant_id!
-                                // Resets UTXO blockDaaScore without ever changing the P2SH address or invalidating heir .kpass!
-                                // Allowed anytime (even after inactivity timer reaches 0, as long as heir hasn't claimed yet).
-                                pushInt(0L)
-                                op(KaspaOpcodes.OP_TXOUTPUTSPK)
-                                op(KaspaOpcodes.OP_TXINPUTINDEX)
-                                op(KaspaOpcodes.OP_TXINPUTSPK)
-                                op(KaspaOpcodes.OP_EQUALVERIFY)
-                                op(KaspaOpcodes.OP_TXINPUTINDEX)
-                                op(KaspaOpcodes.OP_INPUTCOVENANTID)
-                                pushInt(0L)
-                                op(KaspaOpcodes.OP_OUTPUTCOVENANTID)
-                                op(KaspaOpcodes.OP_EQUALVERIFY)
-                                pushData(ownerPk)
-                                op(KaspaOpcodes.OP_CHECKSIG)
-                            }
+                            emitRequireInputIndexZero()
+                            pushInt(0L)
+                            op(KaspaOpcodes.OP_TXOUTPUTSPK)
+                            pushInt(0L)
+                            op(KaspaOpcodes.OP_TXINPUTSPK)
+                            op(KaspaOpcodes.OP_EQUALVERIFY)
+                            emitRequireBoundSingletonContinuation(0L)
+                            emitRequireSingleOutputConservation(MAX_PROTECTED_FEE_SOMPI)
+                            pushData(ownerPk)
+                            op(KaspaOpcodes.OP_CHECKSIG)
                         },
                         tagReclaim to {
+                            // Pure terminal owner exit: allows sweeping multiple UTXOs / stray deposits
                             pushData(ownerPk)
                             op(KaspaOpcodes.OP_CHECKSIG)
                         },
                         tagClaim to {
-                            when {
-                                useTimeMode -> {
-                                    // Legacy v3.2-v3.7 KEYLESS tx.time CLTV heir claim (0-KAS claimable)
-                                    pushInt(deadlineMs)
-                                    op(KaspaOpcodes.OP_CHECKLOCKTIMEVERIFY)
-                                    pushInt(0L)
-                                    op(KaspaOpcodes.OP_TXOUTPUTSPK)
-                                    pushData(heirSpk)
-                                    op(KaspaOpcodes.OP_EQUALVERIFY)
-                                    // Anti-griefing bound: output 0 >= inputAmount - MAX_KEYLESS_FEE_SOMPI
-                                    pushInt(0L)
-                                    op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
-                                    op(KaspaOpcodes.OP_TXINPUTINDEX)
-                                    op(KaspaOpcodes.OP_TXINPUTAMOUNT)
-                                    pushInt(MAX_KEYLESS_FEE_SOMPI)
-                                    op(KaspaOpcodes.OP_SUB)
-                                    op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
-                                    op(KaspaOpcodes.OP_VERIFY)
-                                    op(KaspaOpcodes.OP_TRUE)
-                                }
-                                useKeylessCsv -> {
-                                    // v3.8 Permanent Fixed-Address KEYLESS OP_CHECKSEQUENCEVERIFY heir claim!
-                                    // Kaspa CSV pops its argument (NEVER emit OP_DROP!), verifies this.age >= timeoutDaa,
-                                    // locks output[0] strictly to heirSpk with bounded miner fee (0-KAS claimable!).
-                                    pushInt(timeoutDaa)
-                                    op(KaspaOpcodes.OP_CHECKSEQUENCEVERIFY)
-                                    pushInt(0L)
-                                    op(KaspaOpcodes.OP_TXOUTPUTSPK)
-                                    pushData(heirSpk)
-                                    op(KaspaOpcodes.OP_EQUALVERIFY)
-                                    pushInt(0L)
-                                    op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
-                                    op(KaspaOpcodes.OP_TXINPUTINDEX)
-                                    op(KaspaOpcodes.OP_TXINPUTAMOUNT)
-                                    pushInt(MAX_KEYLESS_FEE_SOMPI)
-                                    op(KaspaOpcodes.OP_SUB)
-                                    op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
-                                    op(KaspaOpcodes.OP_VERIFY)
-                                    op(KaspaOpcodes.OP_TRUE)
-                                }
-                                else -> {
-                                    // Legacy v3.1 signed CSV heirClaim (Kaspa CSV pops argument — NO OP_DROP!)
-                                    pushInt(timeoutDaa)
-                                    op(KaspaOpcodes.OP_CHECKSEQUENCEVERIFY)
-                                    pushInt(0L)
-                                    op(KaspaOpcodes.OP_TXOUTPUTSPK)
-                                    pushData(heirSpk)
-                                    op(KaspaOpcodes.OP_EQUALVERIFY)
-                                    pushData(heirPk)
-                                    op(KaspaOpcodes.OP_CHECKSIG)
-                                }
-                            }
+                            emitRequireInputIndexZero()
+                            pushInt(timeoutDaa)
+                            op(KaspaOpcodes.OP_CHECKSEQUENCEVERIFY)
+                            pushInt(0L)
+                            op(KaspaOpcodes.OP_TXOUTPUTSPK)
+                            pushData(heirSpk)
+                            op(KaspaOpcodes.OP_EQUALVERIFY)
+                            emitRequireSingleOutputConservation(MAX_KEYLESS_FEE_SOMPI)
+                            emitRequireBoundTerminalClose()
+                            op(KaspaOpcodes.OP_TRUE)
                         },
                         tagTopUp to { emitStatefulTopUp(ownerPk) },
                     ),
                 )
-                silSource = when {
-                    useTimeMode -> """
-                        pragma silverscript ^0.1.0;
+                silSource = """
+                    pragma silverscript ^0.2.0;
 
-                        contract DeadMansSwitch(pubkey ownerKey, byte[] heirSpk, int inactivityDeadlineMs) {
-                            entry checkIn(sig ownerSig) {
-                                require(OpOutputCovenantId(0) == OpInputCovenantId(this.activeInputIndex));
-                                require(checkSig(ownerSig, ownerKey));
-                            }
-                            entry ownerReclaim(sig ownerSig) {
-                                require(checkSig(ownerSig, ownerKey));
-                            }
-                            entry heirClaim() {
-                                require(tx.time >= inactivityDeadlineMs);
-                                require(tx.outputs[0].scriptPubKey == heirSpk);
-                                require(tx.outputs[0].value >= tx.inputs[this.activeInputIndex].value - $MAX_KEYLESS_FEE_SOMPI);
-                            }
-                            entry topUp(sig ownerSig) {
-                                require(tx.outputs[0].scriptPubKey == tx.inputs[this.activeInputIndex].scriptPubKey);
-                                require(OpOutputCovenantId(0) == OpInputCovenantId(this.activeInputIndex));
-                                require(tx.outputs[0].value >= tx.inputs[this.activeInputIndex].value);
-                                require(checkSig(ownerSig, ownerKey));
-                            }
+                    contract DeadMansSwitch(pubkey ownerKey, byte[] heirSpk, int inactivityDaa) {
+                        entry checkIn(sig ownerSig) {
+                            require(this.activeInputIndex == 0);
+                            require(tx.outputs[0].scriptPubKey == tx.inputs[0].scriptPubKey);
+                            require(OpAuthOutputCount(0) == 1 && OpAuthOutputIdx(0, 0) == 0);
+                            require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 1);
+                            require(tx.outputs[0].value + $MAX_PROTECTED_FEE_SOMPI >= tx.inputs[0].value);
+                            require(checkSig(ownerSig, ownerKey));
                         }
-                    """.trimIndent()
-                    useKeylessCsv -> """
-                        pragma silverscript ^0.1.0;
-
-                        contract DeadMansSwitch(pubkey ownerKey, byte[] heirSpk, int inactivityDaa) {
-                            entry checkIn(sig ownerSig) {
-                                require(tx.outputs[0].scriptPubKey == tx.inputs[this.activeInputIndex].scriptPubKey);
-                                require(OpOutputCovenantId(0) == OpInputCovenantId(this.activeInputIndex));
-                                require(checkSig(ownerSig, ownerKey));
-                            }
-                            entry ownerReclaim(sig ownerSig) {
-                                require(checkSig(ownerSig, ownerKey));
-                            }
-                            entry heirClaim() {
-                                require(this.age >= inactivityDaa);
-                                require(tx.outputs[0].scriptPubKey == heirSpk);
-                                require(tx.outputs[0].value >= tx.inputs[this.activeInputIndex].value - $MAX_KEYLESS_FEE_SOMPI);
-                            }
-                            entry topUp(sig ownerSig) {
-                                require(tx.outputs[0].scriptPubKey == tx.inputs[this.activeInputIndex].scriptPubKey);
-                                require(OpOutputCovenantId(0) == OpInputCovenantId(this.activeInputIndex));
-                                require(tx.outputs[0].value >= tx.inputs[this.activeInputIndex].value);
-                                require(checkSig(ownerSig, ownerKey));
-                            }
+                        entry ownerReclaim(sig ownerSig) {
+                            require(checkSig(ownerSig, ownerKey));
                         }
-                    """.trimIndent()
-                    else -> """
-                        pragma silverscript ^0.1.0;
-
-                        contract DeadMansSwitch(pubkey ownerKey, pubkey heirKey, byte[] heirSpk, int inactivityDaa) {
-                            entry checkIn(sig ownerSig) {
-                                require(tx.outputs[0].scriptPubKey == tx.inputs[this.activeInputIndex].scriptPubKey);
-                                require(OpOutputCovenantId(0) == OpInputCovenantId(this.activeInputIndex));
-                                require(checkSig(ownerSig, ownerKey));
-                            }
-                            entry ownerReclaim(sig ownerSig) {
-                                require(checkSig(ownerSig, ownerKey));
-                            }
-                            entry heirClaim(sig heirSig) {
-                                require(this.ageDaa >= inactivityDaa);
-                                require(tx.outputs[0].scriptPubKey == heirSpk);
-                                require(checkSig(heirSig, heirKey));
-                            }
-                            entry topUp(sig ownerSig) {
-                                require(tx.outputs[0].scriptPubKey == tx.inputs[this.activeInputIndex].scriptPubKey);
-                                require(OpOutputCovenantId(0) == OpInputCovenantId(this.activeInputIndex));
-                                require(tx.outputs[0].value >= tx.inputs[this.activeInputIndex].value);
-                                require(checkSig(ownerSig, ownerKey));
-                            }
+                        entry heirClaim() {
+                            require(this.activeInputIndex == 0);
+                            require(this.ageDaa >= inactivityDaa);
+                            require(tx.outputs[0].scriptPubKey == heirSpk);
+                            require(tx.outputs[0].value + $MAX_KEYLESS_FEE_SOMPI >= tx.inputs[0].value);
+                            require(OpAuthOutputCount(0) == 0);
+                            require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 0);
                         }
-                    """.trimIndent()
-                }
+                        entry topUp(sig ownerSig) {
+                            require(this.activeInputIndex == 0);
+                            require(tx.outputs[0].scriptPubKey == tx.inputs[0].scriptPubKey);
+                            require(OpAuthOutputCount(0) == 1 && OpAuthOutputIdx(0, 0) == 0);
+                            require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 1);
+                            require(tx.outputs[0].value >= tx.inputs[0].value);
+                            require(checkSig(ownerSig, ownerKey));
+                        }
+                    }
+                """.trimIndent()
             }
 
             CovenantTemplateId.DAILY_SPEND_LIMIT -> {
                 val cap = params.dailyCapSompi.coerceAtLeast(DUST_LIMIT_SOMPI)
-                val remaining = (cap - params.spentInWindowSompi).coerceAtLeast(0L)
+                val spentInWindow = params.spentInWindowSompi.coerceIn(0L, cap)
+                val spent8 = KaspaScriptBuilder.serializeScriptInt(spentInWindow, fixedLen = 8)
                 val windowDaa = params.windowDaa.coerceAtLeast(10L)
                 val bypassUnlockTimeMs = params.fullWithdrawUnlockTimeMs
                 val bypassUnlockDaa = params.fullWithdrawUnlockDaa.coerceAtLeast(0L)
+                stateSpan = SilStateSpanArtifact(offset = 0, len = STATE_PREFIX_LEN_8B)
                 runtimeFields += SilFieldArtifact("spent_in_window", "int")
-                runtimeFields += SilFieldArtifact("window_start_daa", "int")
-                val tagSpend = addEntryDef("spendWithinLimit", "spendWithinLimit(sig)", listOf("ownerSig" to "sig"))
-                val tagResetSpend = addEntryDef("spendAfterReset", "spendAfterReset(sig)", listOf("ownerSig" to "sig"))
+
+                val tagSpend = addEntryDef(
+                    "spendWithinLimit",
+                    "spendWithinLimit(byte[],sig)",
+                    listOf("scriptSuffix" to "byte[]", "ownerSig" to "sig"),
+                )
+                val tagResetSpend = addEntryDef(
+                    "spendAfterReset",
+                    "spendAfterReset(byte[],sig)",
+                    listOf("scriptSuffix" to "byte[]", "ownerSig" to "sig"),
+                )
                 val tagReclaim = addEntryDef("ownerReclaim", "ownerReclaim(sig)", listOf("ownerSig" to "sig"))
                 val tagTopUp = addEntryDef("topUp", "topUp(sig)", listOf("ownerSig" to "sig"))
 
-                emitDispatchChain(
-                    listOf(
-                        tagSpend to {
-                            // Immediate Day-1 spend within remaining cap; rolls remainder back into covenant_id
-                            pushInt(0L)
-                            op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
-                            pushInt(remaining.coerceAtLeast(1L))
-                            op(KaspaOpcodes.OP_LESSTHANOREQUAL)
-                            op(KaspaOpcodes.OP_VERIFY)
-                            op(KaspaOpcodes.OP_TXOUTPUTCOUNT)
-                            pushInt(2L)
-                            op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
-                            op(KaspaOpcodes.OP_IF)
-                            op(KaspaOpcodes.OP_TXINPUTINDEX)
-                            op(KaspaOpcodes.OP_INPUTCOVENANTID)
-                            pushInt(1L)
-                            op(KaspaOpcodes.OP_OUTPUTCOVENANTID)
-                            op(KaspaOpcodes.OP_EQUALVERIFY)
-                            op(KaspaOpcodes.OP_ENDIF)
-                            pushData(ownerPk)
-                            op(KaspaOpcodes.OP_CHECKSIG)
-                        },
-                        tagResetSpend to {
-                            // Once windowDaa has elapsed since the previous spend, full dailyCap refreshes cleanly
+                // Canonical 9-byte state header: bytes[0..8] = 0x08 <8-byte LE spentInWindowSompi>
+                scriptBuilder.pushRawBytes(spent8)
+                // Start of immutableSuffix (bytes[9..end])
+                scriptBuilder.op(KaspaOpcodes.OP_SWAP)
+                if (saltBytes != null) {
+                    scriptBuilder.pushData(saltBytes)
+                    scriptBuilder.op(KaspaOpcodes.OP_DROP)
+                }
+
+                // Shared continuation-vs-terminal verifier for DailySpendLimit.
+                // Expects stack: [scriptSuffix (S), ownerSig, oldSpent8, newSpent] (with 0 < out0 && newSpent <= cap already verified)
+                // Leaves stack: [ownerSig]
+                fun KaspaScriptBuilder.emitDailyContinuationOrTerminal() {
+                    pushInt(0L)
+                    op(KaspaOpcodes.OP_AUTHOUTPUTCOUNT)
+                    pushInt(0L)
+                    op(KaspaOpcodes.OP_GREATERTHAN)
+                    op(KaspaOpcodes.OP_IF)
+                    // Continuation branch: authenticate current SPK (oldSpent8) & outputs[1] SPK (newSpent8),
+                    // enforce KIP-20 singleton at contIdx=1 and two-output value conservation.
+                    emitRequireBoundSingletonContinuation(1L)
+                    emitRequireTwoOutputConservation(MAX_PROTECTED_FEE_SOMPI)
+                    pushInt(3L)
+                    op(KaspaOpcodes.OP_PICK) // [S, ownerSig, oldSpent8, newSpent, S]
+                    pushInt(2L)
+                    op(KaspaOpcodes.OP_ROLL) // [S, ownerSig, newSpent, S, oldSpent8]
+                    pushInt(8L)
+                    op(KaspaOpcodes.OP_SWAP)
+                    op(KaspaOpcodes.OP_CAT) // [S, ownerSig, newSpent, S, 0x08||oldSpent8]
+                    op(KaspaOpcodes.OP_SWAP)
+                    op(KaspaOpcodes.OP_CAT) // [S, ownerSig, newSpent, 0x08||oldSpent8||S]
+                    emitWrapVersionedP2sh()
+                    pushInt(0L)
+                    op(KaspaOpcodes.OP_TXINPUTSPK)
+                    op(KaspaOpcodes.OP_EQUALVERIFY) // [S, ownerSig, newSpent]
+
+                    pushInt(8L)
+                    op(KaspaOpcodes.OP_NUM2BIN) // [S, ownerSig, newSpent8]
+                    pushInt(8L)
+                    op(KaspaOpcodes.OP_SWAP)
+                    op(KaspaOpcodes.OP_CAT) // [S, ownerSig, 0x08||newSpent8]
+                    pushInt(2L)
+                    op(KaspaOpcodes.OP_ROLL) // [ownerSig, 0x08||newSpent8, S]
+                    op(KaspaOpcodes.OP_CAT) // [ownerSig, 0x08||newSpent8||S]
+                    emitWrapVersionedP2sh()
+                    pushInt(1L)
+                    op(KaspaOpcodes.OP_TXOUTPUTSPK)
+                    op(KaspaOpcodes.OP_EQUALVERIFY) // [ownerSig]
+                    op(KaspaOpcodes.OP_ELSE)
+                    // Terminal close: drop [S, oldSpent8, newSpent], enforce bound terminal close + single-output conservation
+                    // (newSpent <= cap already guarantees outputs[0].value <= remaining/dailyCap!)
+                    op(KaspaOpcodes.OP_2DROP) // [S, ownerSig]
+                    op(KaspaOpcodes.OP_SWAP)
+                    op(KaspaOpcodes.OP_DROP) // [ownerSig]
+                    emitRequireBoundTerminalClose()
+                    emitRequireSingleOutputConservation(MAX_PROTECTED_FEE_SOMPI)
+                    op(KaspaOpcodes.OP_ENDIF)
+                }
+
+                // Factored KCC-01 dispatch for DailySpendLimit: shares continuation/terminal & cap verification
+                // across tagSpend and tagResetSpend, keeping redeemScript ~380 bytes (well below 520 B)!
+                scriptBuilder.apply {
+                    op(KaspaOpcodes.OP_DUP)
+                    pushData(tagSpend)
+                    op(KaspaOpcodes.OP_EQUAL)
+                    op(KaspaOpcodes.OP_OVER)
+                    pushData(tagResetSpend)
+                    op(KaspaOpcodes.OP_EQUAL)
+                    op(KaspaOpcodes.OP_BOOLOR)
+                    op(KaspaOpcodes.OP_IF)
+                    // Stack: [S, ownerSig, oldSpent8, tag] — guaranteed tag == tagSpend || tag == tagResetSpend
+                    pushData(tagSpend)
+                    op(KaspaOpcodes.OP_EQUAL)
+                    op(KaspaOpcodes.OP_IF)
+                    // spendWithinLimit: newSpent = oldSpent + outputs[0].value
+                    op(KaspaOpcodes.OP_DUP)
+                    op(KaspaOpcodes.OP_BIN2NUM)
+                    pushInt(0L)
+                    op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
+                    op(KaspaOpcodes.OP_ADD)
+                    op(KaspaOpcodes.OP_ELSE)
+                    // spendAfterReset: rolling CSV reset after windowDaa blocks without spend/top-up
+                    pushInt(windowDaa)
+                    op(KaspaOpcodes.OP_CHECKSEQUENCEVERIFY)
+                    pushInt(0L)
+                    op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
+                    op(KaspaOpcodes.OP_ENDIF)
+                    // Shared verification for spendWithinLimit & spendAfterReset: [S, ownerSig, oldSpent8, newSpent]
+                    emitRequireInputIndexZero()
+                    pushInt(0L)
+                    op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
+                    pushInt(0L)
+                    op(KaspaOpcodes.OP_GREATERTHAN)
+                    op(KaspaOpcodes.OP_VERIFY)
+                    op(KaspaOpcodes.OP_DUP)
+                    pushInt(cap)
+                    op(KaspaOpcodes.OP_LESSTHANOREQUAL)
+                    op(KaspaOpcodes.OP_VERIFY)
+                    emitDailyContinuationOrTerminal()
+                    pushData(ownerPk)
+                    op(KaspaOpcodes.OP_CHECKSIG)
+                    op(KaspaOpcodes.OP_ELSE)
+                    op(KaspaOpcodes.OP_DUP)
+                    pushData(tagReclaim)
+                    op(KaspaOpcodes.OP_EQUAL)
+                    op(KaspaOpcodes.OP_IF)
+                    op(KaspaOpcodes.OP_DROP)
+                    // Stack: [ownerSig, oldSpent8] — pure terminal owner exit once bypass unlock is reached
+                    op(KaspaOpcodes.OP_DROP)
+                    when {
+                        bypassUnlockTimeMs >= LOCK_TIME_THRESHOLD -> {
+                            pushInt(bypassUnlockTimeMs)
+                            op(KaspaOpcodes.OP_CHECKLOCKTIMEVERIFY)
+                        }
+                        bypassUnlockDaa > 0L -> {
+                            pushInt(bypassUnlockDaa)
+                            op(KaspaOpcodes.OP_CHECKLOCKTIMEVERIFY)
+                        }
+                        else -> {
                             pushInt(windowDaa)
                             op(KaspaOpcodes.OP_CHECKSEQUENCEVERIFY)
-                            pushInt(0L)
-                            op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
-                            pushInt(cap)
-                            op(KaspaOpcodes.OP_LESSTHANOREQUAL)
-                            op(KaspaOpcodes.OP_VERIFY)
-                            op(KaspaOpcodes.OP_TXOUTPUTCOUNT)
-                            pushInt(2L)
-                            op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
-                            op(KaspaOpcodes.OP_IF)
-                            op(KaspaOpcodes.OP_TXINPUTINDEX)
-                            op(KaspaOpcodes.OP_INPUTCOVENANTID)
-                            pushInt(1L)
-                            op(KaspaOpcodes.OP_OUTPUTCOVENANTID)
-                            op(KaspaOpcodes.OP_EQUALVERIFY)
-                            op(KaspaOpcodes.OP_ENDIF)
-                            pushData(ownerPk)
-                            op(KaspaOpcodes.OP_CHECKSIG)
-                        },
-                        tagReclaim to {
-                            // Settle & Withdraw All (bypass spending limit once fullWithdrawUnlockTimeMs / DAA is reached!)
-                            when {
-                                bypassUnlockTimeMs >= LOCK_TIME_THRESHOLD -> {
-                                    pushInt(bypassUnlockTimeMs)
-                                    op(KaspaOpcodes.OP_CHECKLOCKTIMEVERIFY)
-                                }
-                                bypassUnlockDaa > 0L -> {
-                                    pushInt(bypassUnlockDaa)
-                                    op(KaspaOpcodes.OP_CHECKLOCKTIMEVERIFY)
-                                }
-                                else -> {
-                                    pushInt(windowDaa)
-                                    op(KaspaOpcodes.OP_CHECKSEQUENCEVERIFY)
-                                }
-                            }
-                            pushData(ownerPk)
-                            op(KaspaOpcodes.OP_CHECKSIG)
-                        },
-                        tagTopUp to { emitStatefulTopUp(ownerPk) },
-                    ),
-                )
+                        }
+                    }
+                    pushData(ownerPk)
+                    op(KaspaOpcodes.OP_CHECKSIG)
+                    op(KaspaOpcodes.OP_ELSE)
+                    pushData(tagTopUp)
+                    op(KaspaOpcodes.OP_EQUALVERIFY)
+                    // Stack: [ownerSig, oldSpent8] — preserves exact spentInWindow prefix unchanged
+                    op(KaspaOpcodes.OP_DROP)
+                    emitStatefulTopUp(ownerPk)
+                    op(KaspaOpcodes.OP_ENDIF)
+                    op(KaspaOpcodes.OP_ENDIF)
+                }
                 val reclaimLine = when {
                     bypassUnlockTimeMs >= LOCK_TIME_THRESHOLD -> "require(tx.time >= fullWithdrawUnlockTimeMs);"
                     bypassUnlockDaa > 0L -> "require(tx.daa >= fullWithdrawUnlockDaa);"
                     else -> "require(this.ageDaa >= windowDaa);"
                 }
                 silSource = """
-                    pragma silverscript ^0.1.0;
+                    pragma silverscript ^0.2.0;
 
                     contract DailySpendLimit(
                         pubkey ownerKey,
                         int dailyCap,
                         int windowDaa,
-                        int spentInWindow,
-                        int fullWithdrawUnlockDaa
+                        int spentInWindow, // 9-byte canonical prefix [0x08][u64_le spentInWindow]
+                        int fullWithdrawUnlock
                     ) {
-                        entry spendWithinLimit(sig ownerSig) {
-                            require(tx.outputs[0].value <= dailyCap - spentInWindow);
-                            if (tx.outputs.length >= 2) {
-                                require(OpOutputCovenantId(1) == OpInputCovenantId(this.activeInputIndex));
+                        entry spendWithinLimit(byte[] scriptSuffix, sig ownerSig) {
+                            require(this.activeInputIndex == 0);
+                            require(tx.outputs[0].value > 0);
+                            int newSpent = spentInWindow + tx.outputs[0].value;
+                            require(newSpent <= dailyCap);
+                            if (OpAuthOutputCount(0) > 0) {
+                                require(OpAuthOutputCount(0) == 1 && OpAuthOutputIdx(0, 0) == 1);
+                                require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 1);
+                                require(tx.outputs[0].value + tx.outputs[1].value + $MAX_PROTECTED_FEE_SOMPI >= tx.inputs[0].value);
+                                require(tx.inputs[0].scriptPubKey == p2sh(blake2b(0x08 + num2bin(spentInWindow, 8) + scriptSuffix)));
+                                require(tx.outputs[1].scriptPubKey == p2sh(blake2b(0x08 + num2bin(newSpent, 8) + scriptSuffix)));
+                            } else {
+                                require(OpAuthOutputCount(0) == 0);
+                                require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 0);
+                                require(tx.outputs[0].value + $MAX_PROTECTED_FEE_SOMPI >= tx.inputs[0].value);
                             }
                             require(checkSig(ownerSig, ownerKey));
                         }
-                        entry spendAfterReset(sig ownerSig) {
+                        entry spendAfterReset(byte[] scriptSuffix, sig ownerSig) {
+                            require(this.activeInputIndex == 0);
                             require(this.ageDaa >= windowDaa);
-                            require(tx.outputs[0].value <= dailyCap);
-                            if (tx.outputs.length >= 2) {
-                                require(OpOutputCovenantId(1) == OpInputCovenantId(this.activeInputIndex));
+                            require(tx.outputs[0].value > 0);
+                            int newSpent = tx.outputs[0].value;
+                            require(newSpent <= dailyCap);
+                            if (OpAuthOutputCount(0) > 0) {
+                                require(OpAuthOutputCount(0) == 1 && OpAuthOutputIdx(0, 0) == 1);
+                                require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 1);
+                                require(tx.outputs[0].value + tx.outputs[1].value + $MAX_PROTECTED_FEE_SOMPI >= tx.inputs[0].value);
+                                require(tx.inputs[0].scriptPubKey == p2sh(blake2b(0x08 + num2bin(spentInWindow, 8) + scriptSuffix)));
+                                require(tx.outputs[1].scriptPubKey == p2sh(blake2b(0x08 + num2bin(newSpent, 8) + scriptSuffix)));
+                            } else {
+                                require(OpAuthOutputCount(0) == 0);
+                                require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 0);
+                                require(tx.outputs[0].value + $MAX_PROTECTED_FEE_SOMPI >= tx.inputs[0].value);
                             }
                             require(checkSig(ownerSig, ownerKey));
                         }
@@ -1057,9 +1232,11 @@ object CovenantCompiler {
                             require(checkSig(ownerSig, ownerKey));
                         }
                         entry topUp(sig ownerSig) {
-                            require(tx.outputs[0].scriptPubKey == tx.inputs[this.activeInputIndex].scriptPubKey);
-                            require(OpOutputCovenantId(0) == OpInputCovenantId(this.activeInputIndex));
-                            require(tx.outputs[0].value >= tx.inputs[this.activeInputIndex].value);
+                            require(this.activeInputIndex == 0);
+                            require(tx.outputs[0].scriptPubKey == tx.inputs[0].scriptPubKey);
+                            require(OpAuthOutputCount(0) == 1 && OpAuthOutputIdx(0, 0) == 0);
+                            require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 1);
+                            require(tx.outputs[0].value >= tx.inputs[0].value);
                             require(checkSig(ownerSig, ownerKey));
                         }
                     }
@@ -1067,11 +1244,14 @@ object CovenantCompiler {
             }
 
             CovenantTemplateId.COLD_WHITELIST -> {
-                val addrs = params.whitelistAddresses
+                val rawAddrs = params.whitelistAddresses
                     .map { it.trim() }
                     .filter { it.isNotBlank() }
-                    .ifEmpty { listOf(params.ownerAddress) }
-                    .take(3)
+                    .distinct()
+                require(rawAddrs.size <= MAX_WHITELIST_ADDRESSES) {
+                    "ColdWhitelist supports at most $MAX_WHITELIST_ADDRESSES whitelisted addresses (got ${rawAddrs.size})"
+                }
+                val addrs = rawAddrs.ifEmpty { listOf(params.ownerAddress) }
                 val spks = addrs.map { decodeVersionedSpk(it, network) }
                 val tagSpend = addEntryDef("spend", "spend(sig)", listOf("ownerSig" to "sig"))
                 val tagTopUp = addEntryDef("topUp", "topUp(sig)", listOf("ownerSig" to "sig"))
@@ -1079,8 +1259,8 @@ object CovenantCompiler {
                 emitDispatchChain(
                     listOf(
                         tagSpend to {
-                            // tx.outputs[0].scriptPubKey must match one of the 1..3 hardcoded cold SPKs;
-                            // if partial spend leaves change in output 1, output 1 MUST stay in the same whitelist P2SH!
+                            emitRequireInputIndexZero()
+                            // tx.outputs[0].scriptPubKey must match one of the 1..3 hardcoded cold SPKs
                             pushInt(0L)
                             op(KaspaOpcodes.OP_TXOUTPUTSPK)
                             spks.forEachIndexed { idx, spk ->
@@ -1102,15 +1282,26 @@ object CovenantCompiler {
                                 }
                             }
                             op(KaspaOpcodes.OP_VERIFY)
+                            // Full withdrawal: outputs[0].value + MAX_FEE >= inputs[0].value (conserves 100% of vault even with external fee inputs)
+                            // Partial withdrawal: outputs.length >= 2 && outputs[1].spk == inputs[0].spk && outputs[0]+outputs[1]+MAX_FEE >= inputs[0]
+                            pushInt(0L)
+                            op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
+                            pushInt(MAX_PROTECTED_FEE_SOMPI)
+                            op(KaspaOpcodes.OP_ADD)
+                            pushInt(0L)
+                            op(KaspaOpcodes.OP_TXINPUTAMOUNT)
+                            op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
+                            op(KaspaOpcodes.OP_NOTIF)
                             op(KaspaOpcodes.OP_TXOUTPUTCOUNT)
                             pushInt(2L)
                             op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
-                            op(KaspaOpcodes.OP_IF)
+                            op(KaspaOpcodes.OP_VERIFY)
                             pushInt(1L)
                             op(KaspaOpcodes.OP_TXOUTPUTSPK)
-                            op(KaspaOpcodes.OP_TXINPUTINDEX)
+                            pushInt(0L)
                             op(KaspaOpcodes.OP_TXINPUTSPK)
                             op(KaspaOpcodes.OP_EQUALVERIFY)
+                            emitRequireTwoOutputConservation(MAX_PROTECTED_FEE_SOMPI)
                             op(KaspaOpcodes.OP_ENDIF)
                             pushData(ownerPk)
                             op(KaspaOpcodes.OP_CHECKSIG)
@@ -1119,20 +1310,23 @@ object CovenantCompiler {
                     ),
                 )
                 silSource = """
-                    pragma silverscript ^0.1.0;
+                    pragma silverscript ^0.2.0;
 
                     contract ColdWhitelist(pubkey ownerKey, byte[][] whitelistedColdSpks) {
                         entry spend(sig ownerSig) {
-                            byte[] outSpk = tx.outputs[0].scriptPubKey;
-                            require(matchesAnyWhitelist(outSpk, whitelistedColdSpks));
-                            if (tx.outputs.length >= 2) {
-                                require(tx.outputs[1].scriptPubKey == tx.inputs[this.activeInputIndex].scriptPubKey);
+                            require(this.activeInputIndex == 0);
+                            require(matchesAnyWhitelist(tx.outputs[0].scriptPubKey, whitelistedColdSpks));
+                            if (tx.outputs[0].value + $MAX_PROTECTED_FEE_SOMPI < tx.inputs[0].value) {
+                                require(tx.outputs.length >= 2);
+                                require(tx.outputs[1].scriptPubKey == tx.inputs[0].scriptPubKey);
+                                require(tx.outputs[0].value + tx.outputs[1].value + $MAX_PROTECTED_FEE_SOMPI >= tx.inputs[0].value);
                             }
                             require(checkSig(ownerSig, ownerKey));
                         }
                         entry topUp(sig ownerSig) {
-                            require(tx.outputs[0].scriptPubKey == tx.inputs[this.activeInputIndex].scriptPubKey);
-                            require(tx.outputs[0].value >= tx.inputs[this.activeInputIndex].value);
+                            require(this.activeInputIndex == 0);
+                            require(tx.outputs[0].scriptPubKey == tx.inputs[0].scriptPubKey);
+                            require(tx.outputs[0].value >= tx.inputs[0].value);
                             require(checkSig(ownerSig, ownerKey));
                         }
                     }
@@ -1148,22 +1342,19 @@ object CovenantCompiler {
                 emitDispatchChain(
                     listOf(
                         tagUnlock to {
-                            // Kaspa CLTV pops argument (NO OP_DROP!)
+                            // Pure terminal owner exit (free of activeInputIndex == 0 so multi-UTXO sweeps work)
                             pushInt(lockVal)
                             op(KaspaOpcodes.OP_CHECKLOCKTIMEVERIFY)
                             pushData(ownerPk)
                             op(KaspaOpcodes.OP_CHECKSIG)
                         },
-                        tagTopUp to {
-                            // Allows adding more KAS into the exact same time-locked P2SH without ever breaking the lock
-                            emitStatelessTopUp(ownerPk)
-                        },
+                        tagTopUp to { emitStatelessTopUp(ownerPk) },
                     ),
                 )
                 val lockCond = if (useTimeLock) "require(tx.time >= unlockTimeMs);" else "require(tx.daa >= unlockDaa);"
                 val lockParam = if (useTimeLock) "int unlockTimeMs" else "int unlockDaa"
                 silSource = """
-                    pragma silverscript ^0.1.0;
+                    pragma silverscript ^0.2.0;
 
                     contract HodlTimelock(pubkey ownerKey, $lockParam) {
                         entry unlock(sig ownerSig) {
@@ -1171,8 +1362,9 @@ object CovenantCompiler {
                             require(checkSig(ownerSig, ownerKey));
                         }
                         entry topUp(sig ownerSig) {
-                            require(tx.outputs[0].scriptPubKey == tx.inputs[this.activeInputIndex].scriptPubKey);
-                            require(tx.outputs[0].value >= tx.inputs[this.activeInputIndex].value);
+                            require(this.activeInputIndex == 0);
+                            require(tx.outputs[0].scriptPubKey == tx.inputs[0].scriptPubKey);
+                            require(tx.outputs[0].value >= tx.inputs[0].value);
                             require(checkSig(ownerSig, ownerKey));
                         }
                     }
@@ -1191,7 +1383,7 @@ object CovenantCompiler {
                     listOf(
                         tagTopUp to { emitStatefulTopUp(ownerPk) },
                         tagGoal to {
-                            // Unlock once accumulated vault UTXO balance >= targetGoalSompi
+                            // Pure terminal owner exit: allows sweeping matured UTXOs once input >= targetGoalSompi
                             op(KaspaOpcodes.OP_TXINPUTINDEX)
                             op(KaspaOpcodes.OP_TXINPUTAMOUNT)
                             pushInt(goal)
@@ -1201,7 +1393,7 @@ object CovenantCompiler {
                             op(KaspaOpcodes.OP_CHECKSIG)
                         },
                         tagFallback to {
-                            // Explicit fallback unlock so funds can never be permanently stuck
+                            // Pure terminal owner exit: recovers bound UTXOs AND any accidental unbound deposits cleanly
                             pushInt(fallbackVal)
                             op(KaspaOpcodes.OP_CHECKLOCKTIMEVERIFY)
                             pushData(ownerPk)
@@ -1212,13 +1404,15 @@ object CovenantCompiler {
                 val fbCond = if (useTimeFallback) "require(tx.time >= fallbackUnlockTimeMs);" else "require(tx.daa >= fallbackUnlockDaa);"
                 val fbParam = if (useTimeFallback) "int fallbackUnlockTimeMs" else "int fallbackUnlockDaa"
                 silSource = """
-                    pragma silverscript ^0.1.0;
+                    pragma silverscript ^0.2.0;
 
                     contract GoalPiggyBank(pubkey ownerKey, int targetGoalSompi, $fbParam) {
                         entry topUp(sig ownerSig) {
-                            require(tx.outputs[0].scriptPubKey == tx.inputs[this.activeInputIndex].scriptPubKey);
-                            require(OpOutputCovenantId(0) == OpInputCovenantId(this.activeInputIndex));
-                            require(tx.outputs[0].value >= tx.inputs[this.activeInputIndex].value);
+                            require(this.activeInputIndex == 0);
+                            require(tx.outputs[0].scriptPubKey == tx.inputs[0].scriptPubKey);
+                            require(OpAuthOutputCount(0) == 1 && OpAuthOutputIdx(0, 0) == 0);
+                            require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 1);
+                            require(tx.outputs[0].value >= tx.inputs[0].value);
                             require(checkSig(ownerSig, ownerKey));
                         }
                         entry unlockGoal(sig ownerSig) {
@@ -1234,252 +1428,174 @@ object CovenantCompiler {
             }
 
             CovenantTemplateId.RECURRING_ALLOWANCE -> {
-                val recSpk = decodeVersionedSpk(params.recipientAddress.ifBlank { params.ownerAddress }, network)
-                val recPk = resolveAddressPubKeyOrFallback(params.recipientAddress, params.recipientPubKeyHex, ownerPk)
-                val allowance = params.allowanceSompi.coerceAtLeast(DUST_LIMIT_SOMPI)
-
-                if (isKeylessTimeSub) {
-                    // KEYLESS tx.time Self-Advancing Recurring Allowance / Subscription!
-                    // Layout: [0x08][8-byte LE nextDueTimeMs][immutableSuffix...]
-                    val nextDue8 = KaspaScriptBuilder.serializeScriptInt(params.nextDueTimeMs, fixedLen = 8)
-                    val intervalMs = params.intervalMs.coerceAtLeast(60_000L)
-                    runtimeFields += SilFieldArtifact("next_due_time_ms", "int")
-
-                    val tagWithdraw = addEntryDef("withdraw", "withdraw(byte[])", listOf("scriptSuffix" to "byte[]"))
-                    val tagCancel = addEntryDef("cancelReclaim", "cancelReclaim(sig)", listOf("ownerSig" to "sig"))
-                    val tagTopUp = addEntryDef("topUp", "topUp(sig)", listOf("ownerSig" to "sig"))
-
-                    // Header: bytes 0..8 = OP_DATA_8 <8-byte LE nextDueTimeMs>
-                    scriptBuilder.pushRawBytes(nextDue8)
-                    // Start of immutableSuffix (bytes 9..end): move dispatchTag back above due8
-                    scriptBuilder.op(KaspaOpcodes.OP_SWAP)
-                    if (saltBytes != null) {
-                        scriptBuilder.pushData(saltBytes)
-                        scriptBuilder.op(KaspaOpcodes.OP_DROP)
-                    }
-
-                    val branches = ArrayList<Pair<ByteArray, KaspaScriptBuilder.() -> Unit>>()
-                    branches += tagWithdraw to {
-                        // Stack here: [scriptSuffix, due8]
-                        // 1. Enforce tx.time >= nextDueTimeMs (Kaspa CLTV pops top copy)
-                        op(KaspaOpcodes.OP_DUP)
-                        op(KaspaOpcodes.OP_CHECKLOCKTIMEVERIFY)
-                        // 2. Enforce output 0 strictly pays recipientSpk & <= allowance
-                        pushInt(0L)
-                        op(KaspaOpcodes.OP_TXOUTPUTSPK)
-                        pushData(recSpk)
-                        op(KaspaOpcodes.OP_EQUALVERIFY)
-                        pushInt(0L)
-                        op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
-                        pushInt(allowance)
-                        op(KaspaOpcodes.OP_LESSTHANOREQUAL)
-                        op(KaspaOpcodes.OP_VERIFY)
-
-                        // 3. Branch on whether pool loops into next cycle (outputs.length >= 2) or final drains
-                        op(KaspaOpcodes.OP_TXOUTPUTCOUNT)
-                        pushInt(2L)
-                        op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
-                        op(KaspaOpcodes.OP_IF)
-                        // 3a. Anti-griefing bounds on payout & looped pool remainder
-                        val minLoopPayout = (allowance - MAX_KEYLESS_FEE_SOMPI).coerceAtLeast(DUST_LIMIT_SOMPI)
-                        pushInt(0L)
-                        op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
-                        pushInt(minLoopPayout)
-                        op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
-                        op(KaspaOpcodes.OP_VERIFY)
-
-                        pushInt(1L)
-                        op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
-                        op(KaspaOpcodes.OP_TXINPUTINDEX)
-                        op(KaspaOpcodes.OP_TXINPUTAMOUNT)
-                        pushInt(allowance + MAX_KEYLESS_FEE_SOMPI)
-                        op(KaspaOpcodes.OP_SUB)
-                        op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
-                        op(KaspaOpcodes.OP_VERIFY)
-
-                        // 3b. Prove scriptSuffix matches THIS input's exact P2SH scriptPubKey
-                        // Stack: [S, D] -> [S, D, S, D]
-                        op(KaspaOpcodes.OP_2DUP)
-                        pushInt(8L) // minimal push for 1-byte [0x08]
-                        op(KaspaOpcodes.OP_SWAP)
-                        op(KaspaOpcodes.OP_CAT) // 0x08 || D
-                        op(KaspaOpcodes.OP_SWAP)
-                        op(KaspaOpcodes.OP_CAT) // 0x08 || D || S
-                        op(KaspaOpcodes.OP_BLAKE2B)
-                        pushData(VERSIONED_P2SH_PREFIX)
-                        op(KaspaOpcodes.OP_SWAP)
-                        op(KaspaOpcodes.OP_CAT)
-                        pushData(VERSIONED_P2SH_SUFFIX)
-                        op(KaspaOpcodes.OP_CAT)
-                        op(KaspaOpcodes.OP_TXINPUTINDEX)
-                        op(KaspaOpcodes.OP_TXINPUTSPK)
-                        op(KaspaOpcodes.OP_EQUALVERIFY)
-
-                        // 3c. Advance nextDueTimeMs += intervalMs via OP_NUM2BIN(8) and bind output 1 SPK + covenant_id
-                        // Stack: [S, D]
-                        op(KaspaOpcodes.OP_BIN2NUM)
-                        pushInt(intervalMs)
-                        op(KaspaOpcodes.OP_ADD)
-                        pushInt(8L)
-                        op(KaspaOpcodes.OP_NUM2BIN) // [S, nextDue8]
-                        pushInt(8L) // [S, nextDue8, 0x08]
-                        op(KaspaOpcodes.OP_SWAP)
-                        op(KaspaOpcodes.OP_CAT) // [S, 0x08 || nextDue8]
-                        op(KaspaOpcodes.OP_SWAP)
-                        op(KaspaOpcodes.OP_CAT) // [0x08 || nextDue8 || S]
-                        op(KaspaOpcodes.OP_BLAKE2B)
-                        pushData(VERSIONED_P2SH_PREFIX)
-                        op(KaspaOpcodes.OP_SWAP)
-                        op(KaspaOpcodes.OP_CAT)
-                        pushData(VERSIONED_P2SH_SUFFIX)
-                        op(KaspaOpcodes.OP_CAT)
-                        pushInt(1L)
-                        op(KaspaOpcodes.OP_TXOUTPUTSPK)
-                        op(KaspaOpcodes.OP_EQUALVERIFY)
-
-                        op(KaspaOpcodes.OP_TXINPUTINDEX)
-                        op(KaspaOpcodes.OP_INPUTCOVENANTID)
-                        pushInt(1L)
-                        op(KaspaOpcodes.OP_OUTPUTCOVENANTID)
-                        op(KaspaOpcodes.OP_EQUALVERIFY)
-                        op(KaspaOpcodes.OP_TRUE)
-                        op(KaspaOpcodes.OP_ELSE)
-                        // Final drain (outputs.length == 1): drop [S, D], ensure full remaining balance minus fee goes to recipient
-                        op(KaspaOpcodes.OP_2DROP)
-                        pushInt(0L)
-                        op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
-                        op(KaspaOpcodes.OP_TXINPUTINDEX)
-                        op(KaspaOpcodes.OP_TXINPUTAMOUNT)
-                        pushInt(MAX_KEYLESS_FEE_SOMPI)
-                        op(KaspaOpcodes.OP_SUB)
-                        op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
-                        op(KaspaOpcodes.OP_VERIFY)
-                        op(KaspaOpcodes.OP_TRUE)
-                        op(KaspaOpcodes.OP_ENDIF)
-                    }
-                    branches += tagCancel to {
-                        op(KaspaOpcodes.OP_DROP) // drop due8
-                        pushData(ownerPk)
-                        op(KaspaOpcodes.OP_CHECKSIG)
-                    }
-                    branches += tagTopUp to {
-                        op(KaspaOpcodes.OP_DROP) // drop due8
-                        emitStatefulTopUp(ownerPk)
-                    }
-                    emitDispatchChain(branches)
-
-                    silSource = """
-                        pragma silverscript ^0.1.0;
-
-                        contract RecurringAllowance(
-                            pubkey ownerKey,
-                            byte[] recipientSpk,
-                            int allowance,
-                            int nextDueTimeMs,
-                            int intervalMs
-                        ) {
-                            entry withdraw(byte[] scriptSuffix) {
-                                require(tx.time >= nextDueTimeMs);
-                                require(tx.outputs[0].scriptPubKey == recipientSpk);
-                                require(tx.outputs[0].value <= allowance);
-                                if (tx.outputs.length >= 2) {
-                                    byte[] nextScript = 0x08 + num2bin(nextDueTimeMs + intervalMs, 8) + scriptSuffix;
-                                    require(tx.outputs[1].scriptPubKey == p2sh(blake2b(nextScript)));
-                                    require(OpOutputCovenantId(1) == OpInputCovenantId(this.activeInputIndex));
-                                }
-                            }
-                            entry cancelReclaim(sig ownerSig) {
-                                require(checkSig(ownerSig, ownerKey));
-                            }
-                            entry topUp(sig ownerSig) {
-                                require(tx.outputs[0].scriptPubKey == tx.inputs[this.activeInputIndex].scriptPubKey);
-                                require(OpOutputCovenantId(0) == OpInputCovenantId(this.activeInputIndex));
-                                require(tx.outputs[0].value >= tx.inputs[this.activeInputIndex].value);
-                                require(checkSig(ownerSig, ownerKey));
-                            }
-                        }
-                    """.trimIndent()
-                } else {
-                    // Legacy v3.1 CSV Recurring Allowance (preserved for existing deployed vaults)
-                    val period = params.periodDaa.coerceIn(10L, MAX_HODL_LOCK_DAA)
-                    val tagWithdraw = addEntryDef("withdraw", "withdraw(sig)", listOf("recipientSig" to "sig"))
-                    val tagCancel = addEntryDef("cancelReclaim", "cancelReclaim(sig)", listOf("ownerSig" to "sig"))
-                    val tagTopUp = addEntryDef("topUp", "topUp(sig)", listOf("ownerSig" to "sig"))
-
-                    emitDispatchChain(
-                        listOf(
-                            tagWithdraw to {
-                                pushInt(period)
-                                op(KaspaOpcodes.OP_CHECKSEQUENCEVERIFY)
-                                pushInt(0L)
-                                op(KaspaOpcodes.OP_TXOUTPUTSPK)
-                                pushData(recSpk)
-                                op(KaspaOpcodes.OP_EQUALVERIFY)
-                                pushInt(0L)
-                                op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
-                                pushInt(allowance)
-                                op(KaspaOpcodes.OP_LESSTHANOREQUAL)
-                                op(KaspaOpcodes.OP_VERIFY)
-                                op(KaspaOpcodes.OP_TXOUTPUTCOUNT)
-                                pushInt(2L)
-                                op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
-                                op(KaspaOpcodes.OP_IF)
-                                pushInt(1L)
-                                op(KaspaOpcodes.OP_TXOUTPUTSPK)
-                                op(KaspaOpcodes.OP_TXINPUTINDEX)
-                                op(KaspaOpcodes.OP_TXINPUTSPK)
-                                op(KaspaOpcodes.OP_EQUALVERIFY)
-                                op(KaspaOpcodes.OP_TXINPUTINDEX)
-                                op(KaspaOpcodes.OP_INPUTCOVENANTID)
-                                pushInt(1L)
-                                op(KaspaOpcodes.OP_OUTPUTCOVENANTID)
-                                op(KaspaOpcodes.OP_EQUALVERIFY)
-                                op(KaspaOpcodes.OP_ENDIF)
-                                pushData(recPk)
-                                op(KaspaOpcodes.OP_CHECKSIG)
-                            },
-                            tagCancel to {
-                                pushData(ownerPk)
-                                op(KaspaOpcodes.OP_CHECKSIG)
-                            },
-                            tagTopUp to { emitStatefulTopUp(ownerPk) },
-                        ),
-                    )
-                    silSource = """
-                        pragma silverscript ^0.1.0;
-
-                        contract RecurringAllowance(pubkey ownerKey, pubkey recipientKey, byte[] recipientSpk, int allowance, int periodDaa) {
-                            entry withdraw(sig recipientSig) {
-                                require(this.ageDaa >= periodDaa);
-                                require(tx.outputs[0].scriptPubKey == recipientSpk);
-                                require(tx.outputs[0].value <= allowance);
-                                if (tx.outputs.length >= 2) {
-                                    require(tx.outputs[1].scriptPubKey == tx.inputs[this.activeInputIndex].scriptPubKey);
-                                    require(OpOutputCovenantId(1) == OpInputCovenantId(this.activeInputIndex));
-                                }
-                                require(checkSig(recipientSig, recipientKey));
-                            }
-                            entry cancelReclaim(sig ownerSig) {
-                                require(checkSig(ownerSig, ownerKey));
-                            }
-                            entry topUp(sig ownerSig) {
-                                require(tx.outputs[0].scriptPubKey == tx.inputs[this.activeInputIndex].scriptPubKey);
-                                require(OpOutputCovenantId(0) == OpInputCovenantId(this.activeInputIndex));
-                                require(tx.outputs[0].value >= tx.inputs[this.activeInputIndex].value);
-                                require(checkSig(ownerSig, ownerKey));
-                            }
-                        }
-                    """.trimIndent()
+                require(isKeylessTimeBasedSubscription(params)) {
+                    "v2 RecurringAllowance requires tx.time keyless schedule (nextDueTimeMs >= $LOCK_TIME_THRESHOLD, intervalMs >= 60000)"
                 }
+                val recSpk = decodeVersionedSpk(params.recipientAddress.ifBlank { params.ownerAddress }, network)
+                val allowance = params.allowanceSompi
+                require(allowance >= MIN_RECURRING_ALLOWANCE_SOMPI) {
+                    "Recurring allowance must be at least ${MIN_RECURRING_ALLOWANCE_SOMPI / SOMPI_PER_KAS.toDouble()} KAS (0.02 KAS)"
+                }
+                val minLoopPayout = allowance - MAX_KEYLESS_FEE_SOMPI
+                val nextDue8 = KaspaScriptBuilder.serializeScriptInt(params.nextDueTimeMs, fixedLen = 8)
+                val intervalMs = params.intervalMs.coerceAtLeast(60_000L)
+                stateSpan = SilStateSpanArtifact(offset = 0, len = STATE_PREFIX_LEN_8B)
+                runtimeFields += SilFieldArtifact("next_due_time_ms", "int")
+
+                val tagWithdraw = addEntryDef("withdraw", "withdraw(byte[])", listOf("scriptSuffix" to "byte[]"))
+                val tagCancel = addEntryDef("cancelReclaim", "cancelReclaim(sig)", listOf("ownerSig" to "sig"))
+                val tagTopUp = addEntryDef("topUp", "topUp(sig)", listOf("ownerSig" to "sig"))
+
+                // Canonical 9-byte state header: bytes[0..8] = 0x08 <8-byte LE nextDueTimeMs>
+                scriptBuilder.pushRawBytes(nextDue8)
+                // Start of immutableSuffix (bytes[9..end])
+                scriptBuilder.op(KaspaOpcodes.OP_SWAP)
+                if (saltBytes != null) {
+                    scriptBuilder.pushData(saltBytes)
+                    scriptBuilder.op(KaspaOpcodes.OP_DROP)
+                }
+
+                emitDispatchChain(
+                    listOf(
+                        tagWithdraw to {
+                            // Stack: [scriptSuffix (S), due8 (D)]
+                            emitRequireInputIndexZero()
+                            // 1. Enforce tx.time >= nextDueTimeMs (Kaspa CLTV pops top copy)
+                            op(KaspaOpcodes.OP_DUP)
+                            op(KaspaOpcodes.OP_CHECKLOCKTIMEVERIFY)
+                            // 2. Enforce output 0 strictly pays recipientSpk & <= allowance
+                            pushInt(0L)
+                            op(KaspaOpcodes.OP_TXOUTPUTSPK)
+                            pushData(recSpk)
+                            op(KaspaOpcodes.OP_EQUALVERIFY)
+                            pushInt(0L)
+                            op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
+                            pushInt(allowance)
+                            op(KaspaOpcodes.OP_LESSTHANOREQUAL)
+                            op(KaspaOpcodes.OP_VERIFY)
+
+                            // 3. Branch on KIP-20 continuation (`OpAuthOutputCount(0) > 0`) vs terminal drain
+                            pushInt(0L)
+                            op(KaspaOpcodes.OP_AUTHOUTPUTCOUNT)
+                            pushInt(0L)
+                            op(KaspaOpcodes.OP_GREATERTHAN)
+                            op(KaspaOpcodes.OP_IF)
+                            // 3a. Anti-griefing minimum payout + exact two-output value conservation (eliminates 0.02 KAS slack)
+                            pushInt(0L)
+                            op(KaspaOpcodes.OP_TXOUTPUTAMOUNT)
+                            pushInt(minLoopPayout)
+                            op(KaspaOpcodes.OP_GREATERTHANOREQUAL)
+                            op(KaspaOpcodes.OP_VERIFY)
+                            emitRequireTwoOutputConservation(MAX_KEYLESS_FEE_SOMPI)
+                            emitRequireBoundSingletonContinuation(1L)
+
+                            // 3b. Authenticate current script (0x08 || D || S) == inputs[0].spk
+                            op(KaspaOpcodes.OP_2DUP)
+                            pushInt(8L)
+                            op(KaspaOpcodes.OP_SWAP)
+                            op(KaspaOpcodes.OP_CAT) // 0x08 || D
+                            op(KaspaOpcodes.OP_SWAP)
+                            op(KaspaOpcodes.OP_CAT) // 0x08 || D || S
+                            emitWrapVersionedP2sh()
+                            pushInt(0L)
+                            op(KaspaOpcodes.OP_TXINPUTSPK)
+                            op(KaspaOpcodes.OP_EQUALVERIFY)
+
+                            // 3c. Advance nextDueTimeMs += intervalMs via OP_NUM2BIN(8) and bind outputs[1].spk
+                            op(KaspaOpcodes.OP_BIN2NUM)
+                            pushInt(intervalMs)
+                            op(KaspaOpcodes.OP_ADD)
+                            pushInt(8L)
+                            op(KaspaOpcodes.OP_NUM2BIN) // [S, nextDue8]
+                            pushInt(8L)
+                            op(KaspaOpcodes.OP_SWAP)
+                            op(KaspaOpcodes.OP_CAT) // [S, 0x08 || nextDue8]
+                            op(KaspaOpcodes.OP_SWAP)
+                            op(KaspaOpcodes.OP_CAT) // [0x08 || nextDue8 || S]
+                            emitWrapVersionedP2sh()
+                            pushInt(1L)
+                            op(KaspaOpcodes.OP_TXOUTPUTSPK)
+                            op(KaspaOpcodes.OP_EQUALVERIFY)
+                            op(KaspaOpcodes.OP_TRUE)
+                            op(KaspaOpcodes.OP_ELSE)
+                            // Final drain: drop [S, D], enforce bound terminal close & outputs[0] >= inputs[0] - MAX_KEYLESS_FEE
+                            op(KaspaOpcodes.OP_2DROP)
+                            emitRequireBoundTerminalClose()
+                            emitRequireSingleOutputConservation(MAX_KEYLESS_FEE_SOMPI)
+                            op(KaspaOpcodes.OP_TRUE)
+                            op(KaspaOpcodes.OP_ENDIF)
+                        },
+                        tagCancel to {
+                            // Pure terminal owner exit (free of activeInputIndex == 0)
+                            op(KaspaOpcodes.OP_DROP) // drop due8
+                            pushData(ownerPk)
+                            op(KaspaOpcodes.OP_CHECKSIG)
+                        },
+                        tagTopUp to {
+                            op(KaspaOpcodes.OP_DROP) // drop due8
+                            emitStatefulTopUp(ownerPk)
+                        },
+                    ),
+                )
+
+                silSource = """
+                    pragma silverscript ^0.2.0;
+
+                    contract RecurringAllowance(
+                        pubkey ownerKey,
+                        byte[] recipientSpk,
+                        int allowance,
+                        int nextDueTimeMs, // 9-byte canonical prefix [0x08][u64_le nextDueTimeMs]
+                        int intervalMs
+                    ) {
+                        // Catch-up schedule: each withdraw advances nextDueTimeMs by one intervalMs step.
+                        entry withdraw(byte[] scriptSuffix) {
+                            require(this.activeInputIndex == 0);
+                            require(tx.time >= nextDueTimeMs);
+                            require(tx.outputs[0].scriptPubKey == recipientSpk);
+                            require(tx.outputs[0].value <= allowance);
+                            if (OpAuthOutputCount(0) > 0) {
+                                require(tx.outputs[0].value >= allowance - $MAX_KEYLESS_FEE_SOMPI);
+                                require(tx.outputs[0].value + tx.outputs[1].value + $MAX_KEYLESS_FEE_SOMPI >= tx.inputs[0].value);
+                                require(OpAuthOutputCount(0) == 1 && OpAuthOutputIdx(0, 0) == 1);
+                                require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 1);
+                                require(tx.inputs[0].scriptPubKey == p2sh(blake2b(0x08 + num2bin(nextDueTimeMs, 8) + scriptSuffix)));
+                                require(tx.outputs[1].scriptPubKey == p2sh(blake2b(0x08 + num2bin(nextDueTimeMs + intervalMs, 8) + scriptSuffix)));
+                            } else {
+                                require(OpAuthOutputCount(0) == 0);
+                                require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 0);
+                                require(tx.outputs[0].value + $MAX_KEYLESS_FEE_SOMPI >= tx.inputs[0].value);
+                            }
+                        }
+                        entry cancelReclaim(sig ownerSig) {
+                            require(checkSig(ownerSig, ownerKey));
+                        }
+                        entry topUp(sig ownerSig) {
+                            require(this.activeInputIndex == 0);
+                            require(tx.outputs[0].scriptPubKey == tx.inputs[0].scriptPubKey);
+                            require(OpAuthOutputCount(0) == 1 && OpAuthOutputIdx(0, 0) == 0);
+                            require(OpCovInputCount(OpInputCovenantId(0)) == 1 && OpCovOutputCount(OpInputCovenantId(0)) == 1);
+                            require(tx.outputs[0].value >= tx.inputs[0].value);
+                            require(checkSig(ownerSig, ownerKey));
+                        }
+                    }
+                """.trimIndent()
             }
         }
 
         val redeemScript = scriptBuilder.toByteArray()
+        require(redeemScript.size <= MAX_REDEEM_SCRIPT_BYTES) {
+            "Compiled P2SH redeem script (${redeemScript.size} B) exceeds consensus $MAX_REDEEM_SCRIPT_BYTES-byte push limit"
+        }
         val redeemHash = KaspaCrypto.blake2b256(redeemScript, domainKey = null)
         val redeemHashHex = KaspaCrypto.bytesToHex(redeemHash)
         val p2shSpk = KaspaAddress.p2shScriptPublicKey(redeemScript)
         val p2shAddr = KaspaAddress.encodeScriptHash(redeemHash, network)
-        val templateHash = SilAbiCodec.computeTemplateHash(redeemScript, ByteArray(0))
+        val templateHash = if (stateSpan.len > 0 && redeemScript.size > stateSpan.len) {
+            SilAbiCodec.computeTemplateHash(ByteArray(0), redeemScript.copyOfRange(stateSpan.len, redeemScript.size))
+        } else {
+            SilAbiCodec.computeTemplateHash(redeemScript, ByteArray(0))
+        }
 
         val abi = SilAbiArtifact(
             schemaVersion = SIL_ABI_SCHEMA_VERSION,
@@ -1495,7 +1611,7 @@ object CovenantCompiler {
                     compiled = SilCompiledContractArtifact(
                         bytecodeHex = KaspaCrypto.bytesToHex(redeemScript),
                         templateHashHex = KaspaCrypto.bytesToHex(templateHash),
-                        stateSpan = SilStateSpanArtifact(offset = 0, len = 0),
+                        stateSpan = stateSpan,
                     ),
                 ),
             ),
@@ -1831,6 +1947,15 @@ object CovenantCompiler {
         )
     }
 
+    private fun compileMatchingVersion(
+        covenant: TrackedCovenant,
+        params: CovenantParams,
+    ): CompiledCovenantBundle = if (covenant.isLegacyV1) {
+        LegacyV1ExitReconstructor.reconstructForExitOnly(covenant.templateId, params, covenant.network)
+    } else {
+        compile(covenant.templateId, params, covenant.network)
+    }
+
     /**
      * Deterministically generates all candidate evolved P2SH addresses for [covenant] so a single
      * batched gRPC `GetUtxosByAddresses` call works universally on 100% of `--utxoindex` nodes
@@ -1860,7 +1985,7 @@ object CovenantCompiler {
                     val endExclusive = subscriptionStartCycleOffset + subscriptionCycleCount.coerceAtLeast(1)
                     for (k in subscriptionStartCycleOffset until endExclusive) {
                         val probeParams = covenant.params.copy(nextDueTimeMs = baseTime + k.toLong() * interval)
-                        runCatching { compile(covenant.templateId, probeParams, covenant.network) }
+                        runCatching { compileMatchingVersion(covenant, probeParams) }
                             .getOrNull()?.p2shAddress?.let { out.add(it) }
                     }
                 }
@@ -1881,7 +2006,7 @@ object CovenantCompiler {
                 }
                 for (s in probeSpent) {
                     val p = covenant.params.copy(spentInWindowSompi = s)
-                    runCatching { compile(covenant.templateId, p, covenant.network) }
+                    runCatching { compileMatchingVersion(covenant, p) }
                         .getOrNull()?.p2shAddress?.let { out.add(it) }
                 }
             }
@@ -1889,26 +2014,36 @@ object CovenantCompiler {
             CovenantTemplateId.CLAWBACK_VAULT -> {
                 // Stage 0 (Vaulted)
                 runCatching {
-                    compile(
-                        covenant.templateId,
+                    compileMatchingVersion(
+                        covenant,
                         covenant.params.copy(vaultStage = 0, pendingUnvaultDestAddress = ""),
-                        covenant.network,
                     )
                 }.getOrNull()?.p2shAddress?.let { out.add(it) }
-                // Stage 1 (Unvaulting) across known & wallet candidate destinations
-                val dests = LinkedHashSet<String>().apply {
-                    add("")
-                    if (covenant.params.pendingUnvaultDestAddress.isNotBlank()) add(covenant.params.pendingUnvaultDestAddress)
-                    if (covenant.params.ownerAddress.isNotBlank()) add(covenant.params.ownerAddress)
-                    if (covenant.params.recoveryAddress.isNotBlank()) add(covenant.params.recoveryAddress)
-                    for (d in candidateDestAddresses.take(6)) {
-                        if (d.isNotBlank()) add(d)
+                if (!covenant.isLegacyV1) {
+                    // v2 ClawbackVault Stage 1 is destination-agnostic (canonical 9-byte stage prefix)
+                    runCatching {
+                        compile(
+                            covenant.templateId,
+                            covenant.params.copy(vaultStage = 1, pendingUnvaultDestAddress = ""),
+                            covenant.network,
+                        )
+                    }.getOrNull()?.p2shAddress?.let { out.add(it) }
+                } else {
+                    // Legacy v1 Stage 1 may embed pendingUnvaultDestAddress
+                    val dests = LinkedHashSet<String>().apply {
+                        add("")
+                        if (covenant.params.pendingUnvaultDestAddress.isNotBlank()) add(covenant.params.pendingUnvaultDestAddress)
+                        if (covenant.params.ownerAddress.isNotBlank()) add(covenant.params.ownerAddress)
+                        if (covenant.params.recoveryAddress.isNotBlank()) add(covenant.params.recoveryAddress)
+                        for (d in candidateDestAddresses.take(6)) {
+                            if (d.isNotBlank()) add(d)
+                        }
                     }
-                }
-                for (dest in dests) {
-                    val p = covenant.params.copy(vaultStage = 1, pendingUnvaultDestAddress = dest)
-                    runCatching { compile(covenant.templateId, p, covenant.network) }
-                        .getOrNull()?.p2shAddress?.let { out.add(it) }
+                    for (dest in dests) {
+                        val p = covenant.params.copy(vaultStage = 1, pendingUnvaultDestAddress = dest)
+                        runCatching { LegacyV1ExitReconstructor.reconstructForExitOnly(covenant.templateId, p, covenant.network) }
+                            .getOrNull()?.p2shAddress?.let { out.add(it) }
+                    }
                 }
             }
 
@@ -1992,9 +2127,9 @@ object CovenantCompiler {
         for (recipe in candidateHistoricalRecipes) {
             if (matchesLiveUtxoScriptHash(recipe.currentRedeemScriptHex, covenant.network, liveUtxo)) {
                 val mergedParams = preserveKeyMetadata(preferred = recipe.params, fallback = covenant.params)
-                val compiled = runCatching { compile(covenant.templateId, mergedParams, covenant.network) }.getOrNull()
+                val compiled = runCatching { compileMatchingVersion(recipe, mergedParams) }.getOrNull()
                 if (compiled != null && matchesLiveUtxoScriptHash(KaspaCrypto.bytesToHex(compiled.redeemScript), covenant.network, liveUtxo)) {
-                    return applyCompiledMatch(covenant, mergedParams, compiled)
+                    return applyCompiledMatch(covenant.copy(templateVersion = recipe.templateVersion), mergedParams, compiled)
                 }
                 val hashHex = KaspaCrypto.bytesToHex(
                     KaspaCrypto.blake2b256(KaspaCrypto.hexToBytes(recipe.currentRedeemScriptHex), domainKey = null),
@@ -2007,18 +2142,19 @@ object CovenantCompiler {
                     abiArtifact = recipe.abiArtifact,
                     params = mergedParams,
                     knownRedeemScriptsHex = (covenant.knownRedeemScriptsHex + recipe.currentRedeemScriptHex).distinct(),
+                    templateVersion = recipe.templateVersion,
                 )
             }
             // Also try compiling recipe.params directly in case recipe script was stale
             val mergedParams = preserveKeyMetadata(preferred = recipe.params, fallback = covenant.params)
-            val compiled = runCatching { compile(covenant.templateId, mergedParams, covenant.network) }.getOrNull()
+            val compiled = runCatching { compileMatchingVersion(recipe, mergedParams) }.getOrNull()
             if (compiled != null && matchesLiveUtxoScriptHash(KaspaCrypto.bytesToHex(compiled.redeemScript), covenant.network, liveUtxo)) {
-                return applyCompiledMatch(covenant, mergedParams, compiled)
+                return applyCompiledMatch(covenant.copy(templateVersion = recipe.templateVersion), mergedParams, compiled)
             }
         }
 
         // Step 2: Check current params freshly compiled (catches stale currentRedeemScriptHex)
-        runCatching { compile(covenant.templateId, covenant.params, covenant.network) }.getOrNull()?.let { fresh ->
+        runCatching { compileMatchingVersion(covenant, covenant.params) }.getOrNull()?.let { fresh ->
             if (matchesLiveUtxoScriptHash(KaspaCrypto.bytesToHex(fresh.redeemScript), covenant.network, liveUtxo)) {
                 return applyCompiledMatch(covenant, covenant.params, fresh)
             }
@@ -2062,7 +2198,7 @@ object CovenantCompiler {
                 for (spent in candidates) {
                     if (!tried.add(spent)) continue
                     val probeParams = covenant.params.copy(spentInWindowSompi = spent)
-                    val bundle = runCatching { compile(covenant.templateId, probeParams, covenant.network) }.getOrNull()
+                    val bundle = runCatching { compileMatchingVersion(covenant, probeParams) }.getOrNull()
                         ?: continue
                     if (matchesLiveUtxoScriptHash(KaspaCrypto.bytesToHex(bundle.redeemScript), covenant.network, liveUtxo)) {
                         return applyCompiledMatch(covenant, probeParams, bundle)
@@ -2071,26 +2207,41 @@ object CovenantCompiler {
             }
 
             CovenantTemplateId.CLAWBACK_VAULT -> {
-                val destCandidates = LinkedHashSet<String>().apply {
-                    add("")
-                    if (covenant.params.pendingUnvaultDestAddress.isNotBlank()) add(covenant.params.pendingUnvaultDestAddress)
-                    if (covenant.params.ownerAddress.isNotBlank()) add(covenant.params.ownerAddress)
-                    if (covenant.params.recoveryAddress.isNotBlank()) add(covenant.params.recoveryAddress)
-                    for (d in candidateDestAddresses) {
-                        if (d.isNotBlank()) add(d)
-                    }
-                }
-                for (stage in intArrayOf(0, 1)) {
-                    val dests = if (stage == 0) listOf("") else destCandidates.toList()
-                    for (dest in dests) {
+                if (!covenant.isLegacyV1) {
+                    for (stage in intArrayOf(0, 1)) {
                         val probeParams = covenant.params.copy(
                             vaultStage = stage,
-                            pendingUnvaultDestAddress = if (stage == 1) dest else "",
+                            pendingUnvaultDestAddress = if (stage == 1) covenant.params.pendingUnvaultDestAddress else "",
                         )
                         val bundle = runCatching { compile(covenant.templateId, probeParams, covenant.network) }.getOrNull()
                             ?: continue
                         if (matchesLiveUtxoScriptHash(KaspaCrypto.bytesToHex(bundle.redeemScript), covenant.network, liveUtxo)) {
                             return applyCompiledMatch(covenant, probeParams, bundle)
+                        }
+                    }
+                } else {
+                    val destCandidates = LinkedHashSet<String>().apply {
+                        add("")
+                        if (covenant.params.pendingUnvaultDestAddress.isNotBlank()) add(covenant.params.pendingUnvaultDestAddress)
+                        if (covenant.params.ownerAddress.isNotBlank()) add(covenant.params.ownerAddress)
+                        if (covenant.params.recoveryAddress.isNotBlank()) add(covenant.params.recoveryAddress)
+                        for (d in candidateDestAddresses) {
+                            if (d.isNotBlank()) add(d)
+                        }
+                    }
+                    for (stage in intArrayOf(0, 1)) {
+                        val dests = if (stage == 0) listOf("") else destCandidates.toList()
+                        for (dest in dests) {
+                            val probeParams = covenant.params.copy(
+                                vaultStage = stage,
+                                pendingUnvaultDestAddress = if (stage == 1) dest else "",
+                            )
+                            val bundle = runCatching {
+                                LegacyV1ExitReconstructor.reconstructForExitOnly(covenant.templateId, probeParams, covenant.network)
+                            }.getOrNull() ?: continue
+                            if (matchesLiveUtxoScriptHash(KaspaCrypto.bytesToHex(bundle.redeemScript), covenant.network, liveUtxo)) {
+                                return applyCompiledMatch(covenant, probeParams, bundle)
+                            }
                         }
                     }
                 }
@@ -2103,7 +2254,7 @@ object CovenantCompiler {
                     // Forward probe k = 1..1000 (handles up to 1,000 automated/shared claims!)
                     for (k in 1..1000) {
                         val probeParams = covenant.params.copy(nextDueTimeMs = baseTime + k.toLong() * interval)
-                        val bundle = runCatching { compile(covenant.templateId, probeParams, covenant.network) }.getOrNull()
+                        val bundle = runCatching { compileMatchingVersion(covenant, probeParams) }.getOrNull()
                             ?: break
                         if (matchesLiveUtxoScriptHash(KaspaCrypto.bytesToHex(bundle.redeemScript), covenant.network, liveUtxo)) {
                             return applyCompiledMatch(covenant, probeParams, bundle)
@@ -2114,7 +2265,7 @@ object CovenantCompiler {
                         val nextT = baseTime - k.toLong() * interval
                         if (nextT < LOCK_TIME_THRESHOLD) break
                         val probeParams = covenant.params.copy(nextDueTimeMs = nextT)
-                        val bundle = runCatching { compile(covenant.templateId, probeParams, covenant.network) }.getOrNull()
+                        val bundle = runCatching { compileMatchingVersion(covenant, probeParams) }.getOrNull()
                             ?: break
                         if (matchesLiveUtxoScriptHash(KaspaCrypto.bytesToHex(bundle.redeemScript), covenant.network, liveUtxo)) {
                             return applyCompiledMatch(covenant, probeParams, bundle)
@@ -2155,6 +2306,13 @@ object CovenantCompiler {
             vaultSaltHex = preferred.vaultSaltHex.ifBlank { fallback.vaultSaltHex },
         )
 
+    /** Returns true iff the compiled ABI entry for [entryName] expects a `scriptSuffix: byte[]` witness arg. */
+    fun entryRequiresScriptSuffix(covenant: TrackedCovenant, entryName: String): Boolean {
+        val params = covenant.abiArtifact.contracts[covenant.templateId.contractName]
+            ?.entries?.get(entryName)?.params.orEmpty()
+        return params.any { it.name == "scriptSuffix" && it.type == "byte[]" }
+    }
+
     /**
      * Estimates the exact Toccata v1 network fee (at 100 sompi/gram floor + 15% safety margin) for
      * spending or topping up a covenant P2SH UTXO, accounting for P2SH script size, compute_budget,
@@ -2173,8 +2331,13 @@ object CovenantCompiler {
         payloadSizeBytes: Int = 0,
     ): Long {
         val redeemLen = (covenant.currentRedeemScriptHex.length / 2).coerceAtLeast(32)
-        val approxSigScriptLen = redeemLen + 10 + (if (isKeyless) 0 else 66) + extraSigScriptBytes
-        val covBudget = if (isKeyless) 6 else 18
+        val autoSuffixBytes = if (extraSigScriptBytes == 0 && entryRequiresScriptSuffix(covenant, entryName)) {
+            (redeemLen - STATE_PREFIX_LEN_8B).coerceAtLeast(0) + 4
+        } else {
+            extraSigScriptBytes
+        }
+        val approxSigScriptLen = redeemLen + 10 + (if (isKeyless) 0 else 66) + autoSuffixBytes
+        val covBudget = if (isKeyless) 8 else 20
 
         val inputs = ArrayList<KaspaMassAndTx.TxInput>().apply {
             add(
@@ -2248,7 +2411,19 @@ object CovenantCompiler {
         extraKeyLookup: (String) -> ByteArray? = { null },
         payload: ByteArray = ByteArray(0),
     ): PreparedCovenantTx {
+        // Hard-block any non-exit spend, topUp, or state continuation on legacy v1.0.0 covenants!
+        LegacyV1ExitReconstructor.assertLegacyV1ExitAllowed(
+            covenant = covenant,
+            entryName = entryName,
+            outputCount = outputs.size,
+            hasCovenantContinuation = outputs.any { it.covenant != null },
+        )
         val redeemScript = KaspaCrypto.hexToBytes(covenant.currentRedeemScriptHex)
+        val resolvedExtraArgs = if (extraScriptArgs.isEmpty() && entryRequiresScriptSuffix(covenant, entryName)) {
+            listOf(SilArgValue.BytesVal(extractStatePrefixScriptSuffix(redeemScript)))
+        } else {
+            extraScriptArgs
+        }
         val allInputs = ArrayList<KaspaMassAndTx.TxInput>().apply {
             add(
                 KaspaMassAndTx.TxInput(
@@ -2297,7 +2472,7 @@ object CovenantCompiler {
         } else {
             emptyList()
         }
-        val combinedArgs = extraScriptArgs + sigArgs
+        val combinedArgs = resolvedExtraArgs + sigArgs
         val covSigScript = SilAbiCodec.encodeContractEntrySigScript(
             abi = covenant.abiArtifact,
             contractName = covenant.templateId.contractName,

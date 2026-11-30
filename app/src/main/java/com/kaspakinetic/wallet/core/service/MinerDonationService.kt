@@ -159,17 +159,32 @@ object MinerDonationController {
                         selfAddress = request.selfAddress,
                         donationFeeSompi = sliceFee,
                         minNetworkFeeRate = request.minFeeRate,
+                        walletId = request.wallet.id,
                     )
 
                     val signed = vault.withDecryptedSecret(request.wallet.id) { mnemonic, passphrase ->
                         val seed = Bip39.mnemonicToSeed(mnemonic, passphrase)
                         try {
-                            KaspaMassAndTx.signPreparedTransaction(prepared) { addr ->
-                                val d = addrMap[addr] ?: selfDerived
+                            KaspaMassAndTx.signPreparedTransaction(
+                                prepared = prepared,
+                                expectedNetwork = request.nodeConfig.network,
+                                expectedWalletId = request.wallet.id,
+                                ownedChangeAddresses = addrMap.keys + setOf(request.selfAddress),
+                            ) { addr ->
+                                val d = addrMap[addr] ?: if (addr == request.selfAddress) selfDerived else null
                                 if (d != null) {
                                     KaspaCrypto.derivePrivateKeyFromSeed(seed, d.chain, d.index, request.wallet.derivationKind)
                                 } else {
-                                    KaspaCrypto.derivePrivateKeyFromSeed(seed, 0, 0, request.wallet.derivationKind)
+                                    val dec = KaspaAddress.decode(addr)
+                                    if (dec != null && dec.version == KaspaAddress.VERSION_PUBKEY && dec.payload.size == 32) {
+                                        KaspaCrypto.resolveSigningKeyForPubKey(
+                                            seed = seed,
+                                            targetXOnlyPubKeyHex = KaspaCrypto.bytesToHex(dec.payload),
+                                            kind = request.wallet.derivationKind,
+                                        )?.privateKey32
+                                    } else {
+                                        null
+                                    }
                                 }
                             }
                         } finally {
@@ -177,12 +192,19 @@ object MinerDonationController {
                         }
                     }
 
-                    val txId = submitWithBackoff(
+                    val broadcastTxId = submitWithBackoff(
                         network = network,
                         nodeConfig = request.nodeConfig,
                         submitJson = signed.submitJson,
                         fallbackTxId = signed.transactionId,
                     )
+                    if (broadcastTxId.isNotBlank() && !broadcastTxId.equals(signed.transactionId, ignoreCase = true)) {
+                        android.util.Log.w(
+                            "MinerDonationService",
+                            "Node returned txId=$broadcastTxId differing from authoritative local txId=${signed.transactionId}",
+                        )
+                    }
+                    val txId = signed.transactionId
                     if (recentTxIds.size >= 200) {
                         recentTxIds.removeFirst()
                     }

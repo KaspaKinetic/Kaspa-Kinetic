@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -1460,6 +1461,26 @@ private fun SharedPassRecipientCard(
                     )
                 }
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = glassSecondaryContentColor(), modifier = Modifier.size(18.dp))
+            }
+
+            if (covenant.isLegacyV1 && !isSettled) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.WarningAmber,
+                        contentDescription = null,
+                        tint = Color(0xFFF39C12),
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Text(
+                        text = com.kaspakinetic.wallet.core.covenants.LegacyV1ExitReconstructor.LEGACY_V1_BANNER_MESSAGE,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFFF39C12),
+                    )
+                }
             }
 
             when (covenant.templateId) {

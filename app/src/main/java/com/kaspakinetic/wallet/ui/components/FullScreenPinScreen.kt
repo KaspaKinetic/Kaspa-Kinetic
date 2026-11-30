@@ -123,6 +123,7 @@ fun FullScreenPinOverlay(
     onPinCreated: suspend (String) -> Unit = {},
     onVerifiedSuccess: () -> Unit = {},
     onDismiss: () -> Unit = {},
+    remainingLockoutMsProvider: () -> Long = { 0L },
 ) {
     SecureScreenEffect(enabled = true)
     BackHandler(enabled = allowDismiss) { onDismiss() }
@@ -148,8 +149,33 @@ fun FullScreenPinOverlay(
     var firstPin by remember { mutableStateOf("") }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var lockoutRemainingMs by remember { mutableStateOf(remainingLockoutMsProvider().coerceAtLeast(0L)) }
 
     val shakeOffset = remember { Animatable(0f) }
+
+    fun formatLockoutNotice(ms: Long): String {
+        val totalSec = ((ms + 999L) / 1_000L).coerceAtLeast(1L)
+        val mins = totalSec / 60L
+        val secs = totalSec % 60L
+        val timeText = if (mins > 0L) "${mins}m ${secs}s" else "${secs}s"
+        return "Too many failed attempts. Try again in $timeText."
+    }
+
+    LaunchedEffect(stage, lockoutRemainingMs) {
+        if (stage == 0) {
+            var rem = remainingLockoutMsProvider().coerceAtLeast(0L)
+            lockoutRemainingMs = rem
+            while (rem > 0L) {
+                errorMsg = formatLockoutNotice(rem)
+                delay(500L)
+                rem = remainingLockoutMsProvider().coerceAtLeast(0L)
+                lockoutRemainingMs = rem
+            }
+            if (errorMsg?.startsWith("Too many failed attempts") == true) {
+                errorMsg = null
+            }
+        }
+    }
 
     fun triggerError(message: String) {
         errorMsg = message
@@ -189,6 +215,14 @@ fun FullScreenPinOverlay(
 
     fun onDigit(digit: String) {
         if (busy || entered.length >= 6) return
+        if (stage == 0) {
+            val rem = remainingLockoutMsProvider().coerceAtLeast(0L)
+            if (rem > 0L) {
+                lockoutRemainingMs = rem
+                triggerError(formatLockoutNotice(rem))
+                return
+            }
+        }
         errorMsg = null
         val next = entered + digit
         entered = next
@@ -200,6 +234,7 @@ fun FullScreenPinOverlay(
                     0 -> {
                         val valid = runCatching { onVerifyPin(next) }.getOrDefault(false)
                         if (valid) {
+                            lockoutRemainingMs = 0L
                             when (mode) {
                                 PinFlowMode.VERIFY, PinFlowMode.REMOVE -> onVerifiedSuccess()
                                 PinFlowMode.CHANGE -> {
@@ -209,7 +244,11 @@ fun FullScreenPinOverlay(
                                 PinFlowMode.CREATE -> Unit
                             }
                         } else {
-                            triggerError(walletStrings.pinIncorrectError)
+                            val rem = remainingLockoutMsProvider().coerceAtLeast(0L)
+                            lockoutRemainingMs = rem
+                            triggerError(
+                                if (rem > 0L) formatLockoutNotice(rem) else walletStrings.pinIncorrectError,
+                            )
                         }
                     }
                     1 -> {

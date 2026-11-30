@@ -420,16 +420,18 @@ object AppUpdateService {
                         @Suppress("DEPRECATION")
                         context.packageManager.getPackageArchiveInfo(tmpFile.absolutePath, 0)
                     }
-                    if (archiveInfo != null) {
-                        if (archiveInfo.packageName != context.packageName) {
-                            tmpFile.delete()
-                            throw SecurityException("Downloaded APK package name mismatch. File deleted for your safety.")
-                        }
-                        val apkVersionCode = PackageInfoCompat.getLongVersionCode(archiveInfo)
-                        if (apkVersionCode <= installedVersionCode.toLong()) {
-                            tmpFile.delete()
-                            throw SecurityException("Downloaded APK version code ($apkVersionCode) is not newer than installed build. File deleted.")
-                        }
+                    if (archiveInfo == null) {
+                        tmpFile.delete()
+                        throw SecurityException("Downloaded APK package metadata could not be verified. File deleted for your safety.")
+                    }
+                    if (archiveInfo.packageName != context.packageName) {
+                        tmpFile.delete()
+                        throw SecurityException("Downloaded APK package name mismatch. File deleted for your safety.")
+                    }
+                    val apkVersionCode = PackageInfoCompat.getLongVersionCode(archiveInfo)
+                    if (apkVersionCode <= installedVersionCode.toLong()) {
+                        tmpFile.delete()
+                        throw SecurityException("Downloaded APK version code ($apkVersionCode) is not newer than installed build. File deleted.")
                     }
                 }
                 if (!tmpFile.renameTo(finalFile)) {

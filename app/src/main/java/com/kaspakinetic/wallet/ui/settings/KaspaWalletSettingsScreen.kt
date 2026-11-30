@@ -154,9 +154,9 @@ fun KaspaWalletSettingsScreen(
     var testingNode by remember { mutableStateOf(false) }
     var nodeTestHealth by remember { mutableStateOf<NodeHealth?>(null) }
 
-    fun openSeedReveal() {
+    fun openSeedReveal(authToken: String? = null) {
         scope.launch {
-            viewModel.revealActiveSeedPhrase()
+            viewModel.revealActiveSeedPhrase(authToken)
                 .onSuccess { phrase -> showSeedDialog = phrase.split(' ') }
                 .onFailure { viewModel.showMessage(it.message ?: "Unable to reveal recovery phrase") }
         }
@@ -309,18 +309,57 @@ fun KaspaWalletSettingsScreen(
                             )
                         }
 
-                        // Show Recovery Phrase (Hot wallets only, gated by PIN when set)
+                        // Show Recovery Phrase (Hot wallets only, fail-closed auth when PIN or biometrics enabled)
                         if (walletState.activeWallet?.isWatchOnly == false) {
                             FluidGlassButton(
                                 modifier = Modifier.fillMaxWidth(),
                                 useBackdropCapture = false,
                                 lockParentGestures = false,
                                 onClick = {
-                                    if (walletState.hasPin) {
-                                        pendingPostPinAction = { openSeedReveal() }
-                                        activePinMode = PinFlowMode.VERIFY
-                                    } else {
-                                        openSeedReveal()
+                                    when (
+                                        com.kaspakinetic.wallet.core.security.AuthPolicyEvaluator.evaluate(
+                                            hasPin = walletState.hasPin,
+                                            biometricsEnabled = walletState.prefs.biometricsEnabled,
+                                            biometricAvailable = bioAvailable,
+                                        )
+                                    ) {
+                                        com.kaspakinetic.wallet.core.security.AuthPolicyDecision.REQUIRE_PIN -> {
+                                            pendingPostPinAction = {
+                                                val token = viewModel.grantInteractiveAuthForActiveWallet(
+                                                    com.kaspakinetic.wallet.core.security.ScopedAuthGrantManager.SCOPE_REVEAL_SEED,
+                                                )
+                                                openSeedReveal(token)
+                                            }
+                                            activePinMode = PinFlowMode.VERIFY
+                                        }
+                                        com.kaspakinetic.wallet.core.security.AuthPolicyDecision.REQUIRE_BIOMETRIC -> {
+                                            val activity = context as? androidx.fragment.app.FragmentActivity
+                                            if (activity != null) {
+                                                SecureVault.promptBiometric(
+                                                    activity = activity,
+                                                    title = walletStrings.appName,
+                                                    subtitle = walletStrings.biometricsDesc,
+                                                    negativeButtonText = kineticStrings.cancel,
+                                                    onSuccess = {
+                                                        val token = viewModel.grantInteractiveAuthForActiveWallet(
+                                                            com.kaspakinetic.wallet.core.security.ScopedAuthGrantManager.SCOPE_REVEAL_SEED,
+                                                        )
+                                                        openSeedReveal(token)
+                                                    },
+                                                    onFallbackOrError = {},
+                                                )
+                                            } else {
+                                                viewModel.showMessage("Unable to verify biometrics in this context.")
+                                            }
+                                        }
+                                        com.kaspakinetic.wallet.core.security.AuthPolicyDecision.FAIL_CLOSED_BIOMETRIC_UNAVAILABLE -> {
+                                            viewModel.showMessage(
+                                                "Biometric authentication is enabled but unavailable. Set a 6-digit PIN or restore biometrics before viewing your recovery phrase.",
+                                            )
+                                        }
+                                        com.kaspakinetic.wallet.core.security.AuthPolicyDecision.ALLOW_UNPROTECTED -> {
+                                            openSeedReveal()
+                                        }
                                     }
                                 },
                             ) {
@@ -640,6 +679,7 @@ fun KaspaWalletSettingsScreen(
                             activePinMode = null
                             pendingPostPinAction = null
                         },
+                        remainingLockoutMsProvider = { viewModel.remainingPinLockoutMs() },
                     )
                 }
 

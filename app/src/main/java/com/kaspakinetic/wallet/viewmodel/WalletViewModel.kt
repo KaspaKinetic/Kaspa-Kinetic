@@ -518,6 +518,24 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
     private var unverifiedCovenantRetryJob: Job? = null
     private var wrpcHandle: LiveStreamHandle? = null
     private val activeWalletEpoch = java.util.concurrent.atomic.AtomicLong(0L)
+    private val scopedAuthGrants = com.kaspakinetic.wallet.core.security.ScopedAuthGrantManager()
+
+    fun remainingPinLockoutMs(): Long = vault.remainingPinLockoutMs()
+
+    fun grantInteractiveAuthForActiveWallet(
+        scopeKey: String = com.kaspakinetic.wallet.core.security.ScopedAuthGrantManager.SCOPE_INTERACTIVE_AUTH,
+    ): String? {
+        val walletId = _uiState.value.activeWallet?.id ?: return null
+        return scopedAuthGrants.grant(
+            walletId = walletId,
+            scopeKey = scopeKey,
+            sessionEpoch = activeWalletEpoch.get(),
+        )
+    }
+
+    fun revokeSensitiveAuthGrants() {
+        scopedAuthGrants.revokeAll()
+    }
     private val covenantActionMutex = kotlinx.coroutines.sync.Mutex()
     private val inFlightCovenantActions = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private var isInForeground: Boolean = true
@@ -582,6 +600,7 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
 
                 if (walletOrNetworkChanged) {
                     activeWalletEpoch.incrementAndGet()
+                    scopedAuthGrants.revokeAll()
                     cancelAllWalletScopedJobs()
                     utxoReconciler.reset()
                     liveSessionUtxoTxIds.clear()
@@ -1599,9 +1618,14 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                     seed.fill(0)
                 }
             }
-            val activeSet = runCatching {
+            val activeSet = try {
                 network.getActiveAddresses(cfg, listOf(probeAddrs.first, probeAddrs.second, probeAddrs.third))
-            }.getOrDefault(emptySet())
+            } catch (e: Exception) {
+                throw IllegalStateException(
+                    "Could not verify legacy 12-word derivation paths because the network query failed (${e.message ?: "network error"}). Please check your node connection and retry.",
+                    e,
+                )
+            }
             if (probeAddrs.first !in activeSet) {
                 if (probeAddrs.second in activeSet) {
                     chosenKind = DerivationKind.LEGACY_972_KDX
@@ -1663,6 +1687,7 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectWallet(walletId: String) {
+        scopedAuthGrants.revokeAll()
         viewModelScope.launch {
             _uiState.update { it.copy(selectedUtxoKeys = emptySet()) }
             dataRepo.selectWallet(walletId)
@@ -2622,7 +2647,8 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
         isBurn: Boolean = false,
     ): Result<PreparedTx> = runCatching {
         val state = _uiState.value
-        val feeRate = state.feeEstimate.rateFor(feePriority)
+        val wallet = state.activeWallet ?: error("No active wallet")
+        val feeRate = KaspaMassAndTx.clampUntrustedFeeRate(state.feeEstimate.rateFor(feePriority))
         val customPool = if (useSelectedUtxos && state.selectedUtxos.isNotEmpty()) state.selectedUtxos else null
         KaspaMassAndTx.prepareSend(
             network = state.activeNetwork,
@@ -2634,6 +2660,8 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
             sendAll = sendAll,
             customSelectedUtxos = customPool,
             isBurn = isBurn,
+            walletId = wallet.id,
+            sessionEpoch = activeWalletEpoch.get(),
         )
     }
 
@@ -2644,6 +2672,7 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
         customFeeSompi: Long? = null,
     ): Result<PreparedTx> = runCatching {
         val state = _uiState.value
+        val wallet = state.activeWallet ?: error("No active wallet")
         val pool = if (useSelectedOnly && state.selectedUtxos.size >= 2) {
             state.selectedUtxos
         } else {
@@ -2653,37 +2682,91 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
             network = state.activeNetwork,
             utxosToCompound = pool,
             destinationAddress = destinationAddress,
-            feeRate = state.feeEstimate.rateFor(feePriority),
+            feeRate = KaspaMassAndTx.clampUntrustedFeeRate(state.feeEstimate.rateFor(feePriority)),
             overrideFeeSompi = customFeeSompi,
+            walletId = wallet.id,
+            sessionEpoch = activeWalletEpoch.get(),
         )
     }
 
     fun exportUnsignedPskt(prepared: PreparedTx): String =
         KaspaMassAndTx.exportUnsignedPsktJson(prepared, _uiState.value.activeNetwork)
 
-    suspend fun signAndBroadcast(prepared: PreparedTx): Result<String> = runCatching {
+    private fun resolveStrictInputPrivateKey(
+        seed: ByteArray,
+        inputAddr: String,
+        addrIndexMap: Map<String, DerivedAddress>,
+        derivationKind: DerivationKind,
+    ): ByteArray? {
+        val decoded = KaspaAddress.decode(inputAddr) ?: return null
+        if (decoded.version != KaspaAddress.VERSION_PUBKEY || decoded.payload.size != 32) return null
+        val derived = addrIndexMap[inputAddr]
+        if (derived != null) {
+            val candidate = KaspaCrypto.derivePrivateKeyFromSeed(seed, derived.chain, derived.index, derivationKind)
+            if (KaspaCrypto.xOnlyPublicKey(candidate).contentEquals(decoded.payload)) {
+                return candidate
+            }
+            candidate.fill(0)
+        }
+        // Fallback ONLY via verified x-only pubkey scan within this wallet's HD tree — NEVER blind (0, 0)!
+        return KaspaCrypto.resolveSigningKeyForPubKey(
+            seed = seed,
+            targetXOnlyPubKeyHex = KaspaCrypto.bytesToHex(decoded.payload),
+            kind = derivationKind,
+        )?.privateKey32
+    }
+
+    suspend fun signAndBroadcast(prepared: PreparedTx, authToken: String? = null): Result<String> = runCatching {
+        val capturedEpoch = activeWalletEpoch.get()
         val state = _uiState.value
         val wallet = state.activeWallet ?: error("No active wallet")
         require(!wallet.isWatchOnly) { "Watch-Only wallets cannot sign transactions" }
+        val authConfigured = state.hasPin || state.prefs.biometricsEnabled
+        if (authConfigured) {
+            val authorized = scopedAuthGrants.consume(
+                walletId = wallet.id,
+                scopeKey = prepared.reviewHash,
+                sessionEpoch = capturedEpoch,
+                token = authToken,
+            )
+            if (!authorized) {
+                throw SecurityException("Signing authorization missing, expired, or invalid for this wallet.")
+            }
+        }
         val addrIndexMap = (state.receiveAddresses + state.changeAddresses).associateBy { it.address }
+        val ownedAddresses = HashSet<String>(addrIndexMap.size + 1).apply {
+            addAll(addrIndexMap.keys)
+            if (state.currentChangeAddress.isNotBlank()) add(state.currentChangeAddress)
+        }
 
         val signed = vault.withDecryptedSecret(wallet.id) { mnemonic, passphrase ->
             val seed = Bip39.mnemonicToSeed(mnemonic, passphrase)
             try {
-                KaspaMassAndTx.signPreparedTransaction(prepared) { inputAddr ->
-                    val derived = addrIndexMap[inputAddr]
-                    if (derived != null) {
-                        KaspaCrypto.derivePrivateKeyFromSeed(seed, derived.chain, derived.index, wallet.derivationKind)
-                    } else {
-                        KaspaCrypto.derivePrivateKeyFromSeed(seed, 0, 0, wallet.derivationKind)
-                    }
+                KaspaMassAndTx.signPreparedTransaction(
+                    prepared = prepared,
+                    expectedNetwork = state.activeNetwork,
+                    expectedWalletId = wallet.id,
+                    expectedSessionEpoch = capturedEpoch,
+                    ownedChangeAddresses = ownedAddresses,
+                ) { inputAddr ->
+                    resolveStrictInputPrivateKey(seed, inputAddr, addrIndexMap, wallet.derivationKind)
                 }
             } finally {
                 seed.fill(0)
             }
         }
+        // Recheck active wallet/network scope immediately before broadcast
+        if (!isCurrentScope(capturedEpoch, wallet.id, state.activeNetwork)) {
+            throw SecurityException("Active wallet or network changed before broadcast; transaction aborted.")
+        }
         val broadcastTxId = network.submitTransaction(state.prefs.nodeConfig, signed.submitJson)
-        val finalTxId = broadcastTxId.ifBlank { signed.transactionId }
+        if (broadcastTxId.isNotBlank() && !broadcastTxId.equals(signed.transactionId, ignoreCase = true)) {
+            android.util.Log.w(
+                "WalletViewModel",
+                "Node returned txId=$broadcastTxId differing from authoritative local txId=${signed.transactionId}",
+            )
+        }
+        val finalTxId = signed.transactionId
         clearUtxoSelection()
 
         // Immediately record an optimistic outgoing tx in Recent Transactions at millisecond 0!
@@ -2941,9 +3024,23 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
         }.getOrNull()
     }
 
-    suspend fun revealActiveSeedPhrase(): Result<String> = runCatching {
-        val wallet = _uiState.value.activeWallet ?: error("No active wallet")
+    suspend fun revealActiveSeedPhrase(authToken: String? = null): Result<String> = runCatching {
+        val capturedEpoch = activeWalletEpoch.get()
+        val state = _uiState.value
+        val wallet = state.activeWallet ?: error("No active wallet")
         require(!wallet.isWatchOnly) { "Watch-Only wallets have no recovery phrase" }
+        val authConfigured = state.hasPin || state.prefs.biometricsEnabled
+        if (authConfigured) {
+            val authorized = scopedAuthGrants.consume(
+                walletId = wallet.id,
+                scopeKey = com.kaspakinetic.wallet.core.security.ScopedAuthGrantManager.SCOPE_REVEAL_SEED,
+                sessionEpoch = capturedEpoch,
+                token = authToken,
+            )
+            if (!authorized) {
+                throw SecurityException("Authorization required or expired to reveal recovery phrase.")
+            }
+        }
         vault.withDecryptedSecret(wallet.id) { mnemonic, _ -> mnemonic }
     }
 
@@ -2951,12 +3048,18 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
         val state = _uiState.value
         val wallet = state.activeWallet ?: error("No active wallet")
         require(!wallet.isWatchOnly) { "Watch-Only wallets cannot sign messages" }
-        val derived = (state.receiveAddresses + state.changeAddresses).firstOrNull { it.address == address }
-            ?: DerivedAddress(address, 0, 0, "m/44'/111111'/0'/0/0")
+        val cleanAddr = address.trim()
+        val decoded = KaspaAddress.decode(cleanAddr)
+            ?: throw IllegalArgumentException("Invalid Kaspa address")
+        require(decoded.version == KaspaAddress.VERSION_PUBKEY && decoded.payload.size == 32) {
+            "Personal message signing requires a standard P2PK Kaspa address"
+        }
+        val addrIndexMap = (state.receiveAddresses + state.changeAddresses).associateBy { it.address }
         vault.withDecryptedSecret(wallet.id) { mnemonic, passphrase ->
             val seed = Bip39.mnemonicToSeed(mnemonic, passphrase)
             try {
-                val privKey = KaspaCrypto.derivePrivateKeyFromSeed(seed, derived.chain, derived.index, wallet.derivationKind)
+                val privKey = resolveStrictInputPrivateKey(seed, cleanAddr, addrIndexMap, wallet.derivationKind)
+                    ?: throw IllegalStateException("Signing key not found in this wallet for address $cleanAddr")
                 try {
                     val digestHex = KaspaCrypto.bytesToHex(KaspaCrypto.hashPersonalMessage(message))
                     val sigHex = KaspaCrypto.signPersonalMessage(privKey, message)
@@ -4089,12 +4192,28 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                     params
                 }
 
+                // Normalize hardened v2 template invariants (prevent any legacy v1 mode from ever being created)
+                val normalizedParams = when (templateId) {
+                    CovenantTemplateId.DEAD_MANS_SWITCH -> baseParamsWithPath.copy(
+                        keylessCsvHeir = true,
+                        inactivityDeadlineMs = 0L,
+                    )
+                    CovenantTemplateId.CLAWBACK_VAULT -> baseParamsWithPath.copy(
+                        vaultStage = 0,
+                        pendingUnvaultDestAddress = "",
+                    )
+                    CovenantTemplateId.DAILY_SPEND_LIMIT -> baseParamsWithPath.copy(
+                        spentInWindowSompi = 0L,
+                    )
+                    else -> baseParamsWithPath
+                }
+
                 // Guarantee every newly deployed covenant carries a unique 16-byte CSPRNG salt so two vaults
                 // with identical user settings NEVER collide on the same P2SH address!
-                val saltedParams = if (baseParamsWithPath.vaultSaltHex.isBlank()) {
-                    baseParamsWithPath.copy(vaultSaltHex = CovenantCompiler.generateVaultSaltHex())
+                val saltedParams = if (normalizedParams.vaultSaltHex.isBlank()) {
+                    normalizedParams.copy(vaultSaltHex = CovenantCompiler.generateVaultSaltHex())
                 } else {
-                    baseParamsWithPath
+                    normalizedParams
                 }
 
                 val compiled = CovenantCompiler.compile(templateId, saltedParams, activeNet)
@@ -4127,6 +4246,7 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                         }
                         val kkcv1Bytes = KineticBackupEngine.encodeKkcv1Payload(
                             recipe = KineticBackupEngine.Kkcv1Recipe(
+                                v = com.kaspakinetic.wallet.core.covenants.COVENANT_TEMPLATE_VERSION_V2,
                                 t = templateId.id,
                                 n = activeNet.id,
                                 l = label.trim().ifBlank { templateId.contractName },
@@ -4143,12 +4263,7 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                             network = activeNet,
                             kkcv1Payload = kkcv1Bytes,
                             keyLookup = { inputAddr ->
-                                val derived = addrIndexMap[inputAddr]
-                                if (derived != null) {
-                                    KaspaCrypto.derivePrivateKeyFromSeed(seed, derived.chain, derived.index, wallet.derivationKind)
-                                } else {
-                                    KaspaCrypto.derivePrivateKeyFromSeed(seed, 0, 0, wallet.derivationKind)
-                                }
+                                resolveStrictInputPrivateKey(seed, inputAddr, addrIndexMap, wallet.derivationKind)
                             },
                         )
                         tx to backupKey
@@ -4195,6 +4310,7 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                         liveStatus = CovenantStatus.UNCONFIRMED,
                         localBroadcastAtMs = now,
                         lastChainVerifiedAtMs = now,
+                        templateVersion = com.kaspakinetic.wallet.core.covenants.COVENANT_TEMPLATE_VERSION_V2,
                     )
                     covenantStoreMutex.withLock {
                         val (saved, _, warn) = covenantRepo.mergeIncomingAndAutoSnapshot(
@@ -4409,6 +4525,16 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                     covenantId = liveCov.covenantIdHex ?: freshPrimaryUtxo.covenantId,
                 )
 
+                // Hard-block legacy v1.0.0 non-exit actions at the ViewModel boundary BEFORE unlocking keys or building txs!
+                if (liveCov.isLegacyV1) {
+                    com.kaspakinetic.wallet.core.covenants.LegacyV1ExitReconstructor.assertLegacyV1ExitAllowed(
+                        covenant = liveCov,
+                        entryName = entryName,
+                        outputCount = 1,
+                        hasCovenantContinuation = entryName in setOf("topUp", "checkIn", "initiateUnvault"),
+                    )
+                }
+
                 // Fast-path for KEYLESS 0-KAS claimable paths (Subscription withdraw & Dead Man's Switch heirClaim):
                 // Requires ZERO wallet unlock, ZERO signing key, and ZERO wallet KAS balance!
                 val isKeylessClaim = (entryName == "withdraw" &&
@@ -4416,7 +4542,7 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                     CovenantCompiler.isKeylessTimeBasedSubscription(liveCov.params)) ||
                     (entryName == "heirClaim" &&
                         liveCov.templateId == CovenantTemplateId.DEAD_MANS_SWITCH &&
-                        CovenantCompiler.isKeylessDeadMansSwitch(liveCov.params))
+                        (!liveCov.isLegacyV1 || CovenantCompiler.isKeylessDeadMansSwitch(liveCov.params)))
 
                 if (isKeylessClaim) {
                     val (prepared, updatedCov) = com.kaspakinetic.wallet.core.covenants.CovenantKeylessExecutor.buildDueKeylessTx(
@@ -4786,14 +4912,14 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                                         "Funds in this vault can only be sent to one of your pre-approved cold addresses.",
                                 )
                             }
-                            // Exact 1-output full sweep OR 2-output partial spend (zero KIP-9 dust-output fee explosion!)
+                            // Exact 1-output full sweep OR 2-output partial spend (legacy v1 ColdWhitelist is strictly 1-output full sweep!)
                             val plan = CovenantCompiler.computeSpendAndFeePlan(
                                 covenant = liveCov,
                                 covenantUtxo = covUtxo,
                                 entryName = "spend",
-                                requestedSpendSompi = spendAmountSompi ?: covBalance,
+                                requestedSpendSompi = if (liveCov.isLegacyV1) covBalance else (spendAmountSompi ?: covBalance),
                                 maxAllowedSpendSompi = Long.MAX_VALUE,
-                                allowCovenantChangeOutput = true,
+                                allowCovenantChangeOutput = !liveCov.isLegacyV1,
                                 payloadSizeBytes = 0,
                             )
                             outputs.add(KaspaMassAndTx.TxOutput(plan.spendSompi, 0, destSpk, destAddr))
@@ -4941,6 +5067,11 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                         val transitionPayload = if (attachStateTransitionKkcv1) {
                             KineticBackupEngine.encodeKkcv1Payload(
                                 recipe = KineticBackupEngine.Kkcv1Recipe(
+                                    v = if (liveCov.isLegacyV1) {
+                                        com.kaspakinetic.wallet.core.covenants.COVENANT_TEMPLATE_VERSION_V1
+                                    } else {
+                                        com.kaspakinetic.wallet.core.covenants.COVENANT_TEMPLATE_VERSION_V2
+                                    },
                                     t = liveCov.templateId.id,
                                     n = activeNet.id,
                                     l = liveCov.label,
@@ -5048,6 +5179,7 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
                             currentRedeemScriptHex = nextRedeemHex,
                             redeemScriptHashHex = nextBundle?.redeemScriptHashHex ?: liveCov.redeemScriptHashHex,
                             abiArtifact = nextBundle?.abiArtifact ?: liveCov.abiArtifact,
+                            silSource = nextBundle?.silSource ?: liveCov.silSource,
                             params = nextParams,
                             knownRedeemScriptsHex = (liveCov.knownRedeemScriptsHex + nextRedeemHex).distinct(),
                             lastUpdatedAtMs = now,

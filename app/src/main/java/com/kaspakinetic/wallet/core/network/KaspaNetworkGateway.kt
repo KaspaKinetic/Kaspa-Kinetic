@@ -238,8 +238,14 @@ class OkHttpKaspaNetworkGateway(
     }
 
     private fun tlsEndpointsFor(config: NodeConfig): List<NodeEndpoint> {
-        val mainFallbacks = KaspaNodePool.tlsFallbackEndpoints(config.network)
-        return if (mainFallbacks.isNotEmpty()) mainFallbacks else listOf(fixedEndpointFor(config))
+        // HW-03: TLS_ONLY MUST NEVER silently downgrade to a plaintext gRPC endpoint.
+        // Mainnet uses verified TLS gRPC endpoints (toccata.kaspium.io:443, node.kaspium.io:443).
+        // Testnet-10 has no public built-in TLS gRPC endpoint, so TLS_ONLY returns empty here and
+        // cleanly fails over to HTTPS REST (https://api-tn10.kaspa.org) instead of plaintext :16210.
+        val builtInTls = KaspaNodePool.tlsFallbackEndpoints(config.network).filter { it.useTls }
+        if (builtInTls.isNotEmpty()) return builtInTls
+        val fixed = fixedEndpointFor(config)
+        return if (fixed.useTls) listOf(fixed) else emptyList()
     }
 
     private fun currentClientIfCompatible(config: NodeConfig): Pair<KaspadGrpcClient, NodeEndpoint>? {
@@ -674,30 +680,46 @@ class OkHttpKaspaNetworkGateway(
         val active = linkedSetOf<String>()
 
         // 1. Primary: Check balances over gRPC (unlimited, zero 429s)
-        val grpcBalances = runCatching {
+        val grpcAttempt = runCatchingNonCancellation {
             withGrpcFailover(config) { grpc, _ -> grpc.getBalancesByAddresses(addresses) }.first
-        }.getOrNull()
+        }
+        val grpcBalances = grpcAttempt.getOrNull()
         grpcBalances?.forEach { (addr, bal) ->
             if (bal > 0L) active.add(addr)
         }
 
         // 2. Also check historical used-but-empty addresses via REST /addresses/active if not rate-limited
+        var restSucceeded = false
+        var lastRestError: Throwable? = null
         if (!isRestRateLimited()) {
             val base = config.effectiveRestUrl
-            addresses.chunked(100).forEach { batch ->
+            val batches = addresses.distinct().chunked(100)
+            var succeededCount = 0
+            for (batch in batches) {
                 val body = buildJsonObject {
                     put("addresses", buildJsonArray { batch.forEach { add(JsonPrimitive(it)) } })
                 }.toString()
-                val response = runCatching { postJson("$base/addresses/active", body) }.getOrNull()
+                val attempt = runCatchingNonCancellation { postJson("$base/addresses/active", body) }
+                val response = attempt.getOrNull()
                 if (response is JsonArray) {
+                    succeededCount++
                     for (el in response) {
                         val obj = el.jsonObject
                         val addr = obj["address"]?.jsonPrimitive?.content ?: continue
                         val isAct = obj["active"]?.jsonPrimitive?.booleanOrNull == true
                         if (isAct) active.add(addr)
                     }
+                } else {
+                    lastRestError = attempt.exceptionOrNull()
+                        ?: IOException("Malformed REST /addresses/active response")
                 }
             }
+            restSucceeded = succeededCount == batches.size
+        }
+        // HW-07: Never silently return emptySet() when both gRPC and REST failed!
+        if (grpcBalances == null && !restSucceeded) {
+            throw (lastRestError ?: grpcAttempt.exceptionOrNull()
+                ?: IOException("Failed to verify address activity over gRPC and REST"))
         }
         active
     }
@@ -731,29 +753,23 @@ class OkHttpKaspaNetworkGateway(
             return@withContext grpcAttempt.getOrThrow()
         }
 
-        // 2. Fallback to REST ONLY if gRPC failed; never silently swallow 429 / network errors into emptyList!
+        // 2. Fallback to REST ONLY if gRPC failed.
+        // HW-06: Abort and throw if ANY REST batch fails so partial UTXO snapshots NEVER wipe or hide balances!
         val base = config.effectiveRestUrl
         val out = ArrayList<UtxoItem>()
         val seen = HashSet<String>()
-        var succeededBatches = 0
-        var lastError: Throwable? = grpcAttempt.exceptionOrNull()
+        val batches = addresses.distinct().chunked(50)
 
-        addresses.distinct().chunked(50).forEach { batch ->
+        for ((batchIdx, batch) in batches.withIndex()) {
             val body = buildJsonObject {
                 put("addresses", buildJsonArray { batch.forEach { add(JsonPrimitive(it)) } })
             }.toString()
-            val batchAttempt = runCatching { postJson("$base/addresses/utxos", body) }
-            val batchResp = batchAttempt.getOrNull()
-            if (batchResp is JsonArray) {
-                succeededBatches++
-                parseUtxoArray(batchResp, out, seen)
-            } else {
-                lastError = batchAttempt.exceptionOrNull() ?: lastError
-                if (lastError is RateLimitedException) throw lastError as RateLimitedException
+            val batchResp = postJson("$base/addresses/utxos", body)
+                ?: throw IOException("Empty REST UTXO response for batch ${batchIdx + 1}/${batches.size}")
+            if (batchResp !is JsonArray) {
+                throw IOException("Malformed REST UTXO response for batch ${batchIdx + 1}/${batches.size}")
             }
-        }
-        if (succeededBatches == 0) {
-            throw (lastError ?: IOException("Failed to fetch UTXOs from gRPC and REST"))
+            parseUtxoArray(batchResp, out, seen)
         }
         out.sortedByDescending { it.amountSompi }
     }
@@ -982,7 +998,15 @@ class OkHttpKaspaNetworkGateway(
         val grpcFee = runCatching {
             withGrpcFailover(config) { grpc, _ -> grpc.getFeeEstimate() }.first
         }.getOrNull()
-        if (grpcFee != null) return@withContext grpcFee
+        if (grpcFee != null) {
+            val low = com.kaspakinetic.wallet.core.tx.KaspaMassAndTx.clampUntrustedFeeRate(grpcFee.lowRate)
+            val normal = com.kaspakinetic.wallet.core.tx.KaspaMassAndTx.clampUntrustedFeeRate(grpcFee.normalRate)
+            val priority = maxOf(
+                com.kaspakinetic.wallet.core.tx.KaspaMassAndTx.clampUntrustedFeeRate(grpcFee.priorityRate),
+                normal,
+            )
+            return@withContext grpcFee.copy(lowRate = low, normalRate = normal, priorityRate = priority)
+        }
 
         // 2. Fallback to REST if not rate-limited
         if (isRestRateLimited()) return@withContext FeeEstimate(lowRate = 1.0, normalRate = 1.0, priorityRate = 2.0)
@@ -991,16 +1015,22 @@ class OkHttpKaspaNetworkGateway(
             ?: return@withContext FeeEstimate(lowRate = 1.0, normalRate = 1.0, priorityRate = 2.0)
 
         val priorityBucket = obj["priorityBucket"] as? JsonObject
-        val priorityRate = priorityBucket?.get("feerate")?.jsonPrimitive?.doubleOrNull?.coerceAtLeast(1.0) ?: 1.0
+        val priorityRate = com.kaspakinetic.wallet.core.tx.KaspaMassAndTx.clampUntrustedFeeRate(
+            priorityBucket?.get("feerate")?.jsonPrimitive?.doubleOrNull ?: 1.0,
+        )
         val prioritySec = priorityBucket?.get("estimatedSeconds")?.jsonPrimitive?.doubleOrNull ?: 1.0
 
         val normalBuckets = obj["normalBuckets"] as? JsonArray
-        val normalRate = (normalBuckets?.firstOrNull() as? JsonObject)
-            ?.get("feerate")?.jsonPrimitive?.doubleOrNull?.coerceAtLeast(1.0) ?: priorityRate
+        val normalRate = com.kaspakinetic.wallet.core.tx.KaspaMassAndTx.clampUntrustedFeeRate(
+            (normalBuckets?.firstOrNull() as? JsonObject)
+                ?.get("feerate")?.jsonPrimitive?.doubleOrNull ?: priorityRate,
+        )
 
         val lowBuckets = obj["lowBuckets"] as? JsonArray
-        val lowRate = (lowBuckets?.firstOrNull() as? JsonObject)
-            ?.get("feerate")?.jsonPrimitive?.doubleOrNull?.coerceAtLeast(1.0) ?: 1.0
+        val lowRate = com.kaspakinetic.wallet.core.tx.KaspaMassAndTx.clampUntrustedFeeRate(
+            (lowBuckets?.firstOrNull() as? JsonObject)
+                ?.get("feerate")?.jsonPrimitive?.doubleOrNull ?: 1.0,
+        )
 
         FeeEstimate(
             lowRate = lowRate,
@@ -1194,6 +1224,38 @@ class OkHttpKaspaNetworkGateway(
         }
     }
 
+    private fun readBoundedResponseText(
+        body: okhttp3.ResponseBody?,
+        maxBytes: Int,
+        truncateOnOverflow: Boolean = false,
+    ): String {
+        if (body == null) return ""
+        val declaredLen = body.contentLength()
+        if (!truncateOnOverflow && declaredLen > maxBytes.toLong()) {
+            throw IOException("HTTP response exceeds maximum allowed size ($maxBytes bytes)")
+        }
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        body.byteStream().use { input ->
+            var total = 0
+            while (true) {
+                val read = input.read(buf)
+                if (read < 0) break
+                val remaining = maxBytes - total
+                if (read > remaining) {
+                    if (truncateOnOverflow) {
+                        if (remaining > 0) out.write(buf, 0, remaining)
+                        break
+                    }
+                    throw IOException("HTTP response exceeds maximum allowed size ($maxBytes bytes)")
+                }
+                out.write(buf, 0, read)
+                total += read
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
     private fun getJson(url: String): JsonElement? {
         ensureRestNotBackedOff()
         val req = Request.Builder()
@@ -1207,11 +1269,11 @@ class OkHttpKaspaNetworkGateway(
                 throw RateLimitedException(waitSec)
             }
             if (!resp.isSuccessful) {
-                val body = resp.body?.string()
+                val body = readBoundedResponseText(resp.body, MAX_ERROR_BODY_BYTES, truncateOnOverflow = true)
                 throw IOException(KaspaErrorSanitizer.sanitize(body, resp.code))
             }
             consecutive429s.set(0)
-            val text = resp.body?.string()?.takeIf { it.isNotBlank() } ?: return null
+            val text = readBoundedResponseText(resp.body, MAX_JSON_RESPONSE_BYTES).takeIf { it.isNotBlank() } ?: return null
             return json.parseToJsonElement(text)
         }
     }
@@ -1230,11 +1292,11 @@ class OkHttpKaspaNetworkGateway(
                 throw RateLimitedException(waitSec)
             }
             if (!resp.isSuccessful) {
-                val errBody = resp.body?.string()
+                val errBody = readBoundedResponseText(resp.body, MAX_ERROR_BODY_BYTES, truncateOnOverflow = true)
                 throw IOException(KaspaErrorSanitizer.sanitize(errBody, resp.code))
             }
             consecutive429s.set(0)
-            val text = resp.body?.string()?.takeIf { it.isNotBlank() } ?: return null
+            val text = readBoundedResponseText(resp.body, MAX_JSON_RESPONSE_BYTES).takeIf { it.isNotBlank() } ?: return null
             return json.parseToJsonElement(text)
         }
     }
@@ -1332,8 +1394,14 @@ class OkHttpKaspaNetworkGateway(
             .build()
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null
-            val text = resp.body?.string()?.takeIf { it.isNotBlank() } ?: return null
+            val text = readBoundedResponseText(resp.body, MAX_EXTERNAL_JSON_BYTES).takeIf { it.isNotBlank() } ?: return null
             return json.parseToJsonElement(text)
         }
+    }
+
+    companion object {
+        const val MAX_JSON_RESPONSE_BYTES: Int = 8 * 1024 * 1024 // 8 MiB
+        const val MAX_EXTERNAL_JSON_BYTES: Int = 1 * 1024 * 1024 // 1 MiB
+        const val MAX_ERROR_BODY_BYTES: Int = 16 * 1024 // 16 KiB
     }
 }

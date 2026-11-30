@@ -2192,14 +2192,14 @@ fun NodeConfigEditorBody(
         val activeMode = nodeConfig.effectiveConnectionMode
         val modeOptions = listOf(
             Triple(
-                NodeConnectionMode.AUTOMATIC_SCAN,
-                walletStrings.nodeModeAutoScanTitle,
-                walletStrings.nodeModeAutoScanDesc,
-            ),
-            Triple(
                 NodeConnectionMode.TLS_ONLY,
                 walletStrings.nodeModeTlsOnlyTitle,
                 walletStrings.nodeModeTlsOnlyDesc,
+            ),
+            Triple(
+                NodeConnectionMode.AUTOMATIC_SCAN,
+                "${walletStrings.nodeModeAutoScanTitle} (Advanced • Plaintext)",
+                "${walletStrings.nodeModeAutoScanDesc} Warning: community gRPC nodes use unencrypted plaintext transport.",
             ),
             Triple(
                 NodeConnectionMode.CUSTOM,
@@ -2298,7 +2298,7 @@ fun NodeConfigEditorBody(
                                     color = titleColor,
                                     modifier = Modifier.weight(1f, fill = false),
                                 )
-                                if (mode == NodeConnectionMode.AUTOMATIC_SCAN) {
+                                if (mode == NodeConnectionMode.TLS_ONLY) {
                                     val badgeShape = ContinuousCornerShape(10.dp)
                                     val badgeBg = when {
                                         reduceTransparency -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)

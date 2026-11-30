@@ -69,12 +69,25 @@ object CovenantKeylessExecutor {
 
                 var prepared: PreparedCovenantTx? = null
                 var updatedCov: TrackedCovenant? = null
+                val minLoopPayout = (allowance - CovenantCompiler.MAX_KEYLESS_FEE_SOMPI).coerceAtLeast(DUST_LIMIT_SOMPI)
                 repeat(3) {
-                    val canLoop = totalSompi >= allowance + estFeeLoop + DUST_LIMIT_SOMPI
+                    // Exact RA-03 boundary rule:
+                    // - If totalSompi <= allowance + MAX_KEYLESS_FEE_SOMPI: clean 1-output terminal drain
+                    //   (payout <= allowance AND fee <= MAX_KEYLESS_FEE_SOMPI always holds!).
+                    // - If totalSompi > allowance + MAX_KEYLESS_FEE_SOMPI: loop continuation (never allowed on legacy v1).
+                    val shouldLoop = totalSompi > allowance + CovenantCompiler.MAX_KEYLESS_FEE_SOMPI
+                    if (shouldLoop && covenant.isLegacyV1) {
+                        LegacyV1ExitReconstructor.assertLegacyV1ExitAllowed(
+                            covenant = covenant,
+                            entryName = "withdraw",
+                            outputCount = 2,
+                            hasCovenantContinuation = true,
+                        )
+                    }
                     val outs: List<KaspaMassAndTx.TxOutput>
                     val candidateUpdated: TrackedCovenant
 
-                    if (canLoop) {
+                    if (shouldLoop) {
                         val nextParams = covenant.params.copy(
                             nextDueTimeMs = covenant.params.nextDueTimeMs + covenant.params.intervalMs,
                         )
@@ -84,10 +97,18 @@ object CovenantKeylessExecutor {
                             network = network,
                         )
                         val nextRedeemHex = KaspaCrypto.bytesToHex(nextBundle.redeemScript)
-                        val remainder = totalSompi - allowance - estFeeLoop
+                        // If full `allowance` leaves < DUST_LIMIT_SOMPI after fee, trim payout slightly within
+                        // `[allowance - MAX_KEYLESS_FEE_SOMPI, allowance]` so remainder >= DUST_LIMIT_SOMPI (zero dust stranding).
+                        val loopPayout = if (totalSompi - allowance - estFeeLoop >= DUST_LIMIT_SOMPI) {
+                            allowance
+                        } else {
+                            (totalSompi - estFeeLoop - DUST_LIMIT_SOMPI).coerceIn(minLoopPayout, allowance)
+                        }
+                        val remainder = totalSompi - loopPayout - estFeeLoop
+                        if (remainder < DUST_LIMIT_SOMPI) return null
                         outs = listOf(
                             KaspaMassAndTx.TxOutput(
-                                valueSompi = allowance,
+                                valueSompi = loopPayout,
                                 scriptPublicKeyVersion = 0,
                                 scriptPublicKey = recSpk,
                                 address = recAddr,
@@ -113,6 +134,7 @@ object CovenantKeylessExecutor {
                             liveBalanceSompi = remainder,
                             liveStatus = CovenantStatus.ACTIVE,
                             lastUpdatedAtMs = wallNowMs,
+                            templateVersion = COVENANT_TEMPLATE_VERSION_V2,
                         )
                     } else {
                         val payout = (totalSompi - estFeeDrain).coerceAtMost(allowance)
@@ -153,7 +175,7 @@ object CovenantKeylessExecutor {
                     if (built.feeSompi >= exactNeeded) {
                         return@repeat
                     }
-                    if (canLoop) {
+                    if (shouldLoop) {
                         estFeeLoop = exactNeeded
                     } else {
                         estFeeDrain = exactNeeded
@@ -168,11 +190,16 @@ object CovenantKeylessExecutor {
             }
 
             CovenantTemplateId.DEAD_MANS_SWITCH -> {
-                val isTimeMode = CovenantCompiler.isKeylessTimeBasedDeadMansSwitch(covenant.params)
-                val isCsvMode = CovenantCompiler.isKeylessCsvDeadMansSwitch(covenant.params)
+                val isTimeMode = covenant.isLegacyV1 && CovenantCompiler.isKeylessTimeBasedDeadMansSwitch(covenant.params)
+                val isCsvMode = !covenant.isLegacyV1 || CovenantCompiler.isKeylessCsvDeadMansSwitch(covenant.params)
                 if (!isTimeMode && !isCsvMode) return null
                 if (preferredEntry != null && preferredEntry != "heirClaim") return null
-                val timeoutDaa = covenant.params.inactivityDaa.coerceIn(10L, CovenantCompiler.MAX_HODL_LOCK_DAA)
+                val rawTimeout = if (covenant.params.inactivityDaa > 0L) {
+                    covenant.params.inactivityDaa
+                } else {
+                    (covenant.params.inactivityDurationMs / 1_000L) * CovenantCompiler.DAA_BLOCKS_PER_SECOND
+                }
+                val timeoutDaa = rawTimeout.coerceIn(10L, CovenantCompiler.MAX_HODL_LOCK_DAA)
                 if (isTimeMode) {
                     if (!CovenantCompiler.isTimeLockReady(covenant.params.inactivityDeadlineMs, pastMedianTimeMs)) return null
                 } else {
